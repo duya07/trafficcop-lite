@@ -3324,6 +3324,7 @@ normalize_vnstat_json_for_interface() {
         select(($interface.updated | type) == "object") |
         select(($interface.traffic | type) == "object") |
         select(($interface.traffic.day | type) == "array") |
+        select(($interface.traffic.day | length) > 0) |
         select(all($interface.traffic.day[];
             (.date | valid_date) and (.rx | uint) and (.tx | uint))) |
         {jsonversion: "2", interfaces: [$interface]}

@@ -1982,7 +1982,36 @@ rollback_script_update() {
     ntc_operation_log update-rollback success
 }
 
+# 生命周期锁独立于 WORK_DIR：卸载删除目录后，排队者仍锁住同一个 inode。
+# 与 Dog 共用的 TC 锁只保护内核规则，本锁仅串行本项目的更新和卸载入口。
+acquire_lifecycle_lock() {
+    local lock_file="${TRAFFICCOP_LIFECYCLE_LOCK_FILE:-/run/lock/trafficcop-lite-lifecycle.lock}"
+    mkdir -p "$(dirname "$lock_file")" || return 1
+    exec {lifecycle_lock_fd}>"$lock_file" || return 1
+    if ! flock -x "$lifecycle_lock_fd"; then
+        exec {lifecycle_lock_fd}>&-
+        return 1
+    fi
+}
+
+release_lifecycle_lock() {
+    flock -u "$lifecycle_lock_fd" 2>/dev/null || true
+    exec {lifecycle_lock_fd}>&-
+}
+
 update_scripts() {
+    local lifecycle_lock_fd status=0
+    if ! acquire_lifecycle_lock; then
+        ui_err "更新已中止：无法取得生命周期锁，未作任何修改。"
+        return 1
+    fi
+    # 在当前 shell 调用，保留 UPDATE_PREVIOUS_VERSION / UPDATE_NEW_VERSION 给菜单。
+    update_scripts_locked "$@" || status=$?
+    release_lifecycle_lock
+    return "$status"
+}
+
+update_scripts_locked() {
     local update_base="${1:-$RAW_BASE}"
     local scripts=("trafficcop-lite.sh" "$MONITOR_SCRIPT" "$TELEGRAM_SCRIPT" "$MACHINE_LIMIT_SCRIPT")
     local temp_files=()
@@ -2845,18 +2874,35 @@ stop_all_services() {
 }
 
 remove_shortcut_links() {
-    local link
+    local link status=0
     for link in "$SHORTCUT_PATH" "$LEGACY_NCL_SHORTCUT_PATH" "$LEGACY_TC_SHORTCUT_PATH"; do
         if [ "$(readlink "$link" 2>/dev/null)" = "$WORK_DIR/trafficcop-lite.sh" ]; then
-            rm -f "$link" && ui_ok "已删除快捷命令 $link"
+            if rm -f "$link"; then
+                ui_ok "已删除快捷命令 $link"
+            else
+                ui_err "删除快捷命令 $link 失败，请手动检查。"
+                status=1
+            fi
         fi
     done
+    return "$status"
 }
 
 # 卸载。先问完所有问题，再按“备份 → 解除限速 → 取消计划关机 → 删除定时任务 → 删除目录”执行；
 # 删除定时任务之前任何一步失败都会中止，监控照常运行（1.x 先删定时任务，之后失败会留下没人解除的限速）。
 uninstall_lite() {
-    local confirm="" keep_backup="" backup_dir="" cancel_unowned=""
+    local lifecycle_lock_fd status=0
+    if ! acquire_lifecycle_lock; then
+        ui_err "卸载已中止：无法取得生命周期锁，未作任何修改。"
+        return 1
+    fi
+    uninstall_lite_locked || status=$?
+    release_lifecycle_lock
+    return "$status"
+}
+
+uninstall_lite_locked() {
+    local confirm="" keep_backup="" backup_dir="" cancel_unowned="" status=0
     ui_title "卸载 NTC"
     ui_note "会删除：$WORK_DIR（可先备份）、NTC 的定时任务、限速规则和它安排的关机、快捷命令 ntc。"
     ui_note "不会卸载 vnstat、jq、bc 等系统软件包（之后可在依赖管理里处理）。"
@@ -2928,10 +2974,14 @@ uninstall_lite() {
         ui_ok "已删除 $WORK_DIR"
     fi
     release_monitor_cleanup_lock
-    remove_shortcut_links
+    remove_shortcut_links || status=1
     if ! cleanup_tc_recovery_files_if_unused; then
         ui_err "NTC 主体已删除，但共享 TC 自动恢复文件未能安全清理；卸载未完整完成。"
-        return 1
+        status=1
+    fi
+    if [ "$status" -ne 0 ]; then
+        ui_err "NTC 主体已删除，但仍有清理失败；卸载未完整完成，请检查以上错误。"
+        return "$status"
     fi
     ui_ok "卸载完成。"
     return 0

@@ -8,6 +8,7 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 MONITOR_SCRIPT="$ROOT_DIR/trafficcop-lite-monitor.sh"
 TELEGRAM_SCRIPT="$ROOT_DIR/trafficcop-lite-telegram.sh"
 TEST_ROOT=$(mktemp -d)
+export TRAFFICCOP_LIFECYCLE_LOCK_FILE="$TEST_ROOT/lifecycle.lock"
 WORK_DIR="$TEST_ROOT/default-audit"
 PASSED=0
 FAILED=0
@@ -73,6 +74,16 @@ load_function() {
             ;;
         update_scripts|download_component)
             for helper in fetch_release_sums verify_release_file; do
+                load_function "$1" "$helper" || return 1
+            done
+            if [ "$2" = update_scripts ]; then
+                for helper in acquire_lifecycle_lock release_lifecycle_lock update_scripts_locked; do
+                    load_function "$1" "$helper" || return 1
+                done
+            fi
+            ;;
+        uninstall_lite)
+            for helper in acquire_lifecycle_lock release_lifecycle_lock uninstall_lite_locked; do
                 load_function "$1" "$helper" || return 1
             done
             ;;
@@ -7614,6 +7625,10 @@ source "$ROOT_DIR/tests/ntc21-shutdown-regression.sh"
 source "$ROOT_DIR/tests/ntc21-telegram-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-restore-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-accounting-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-lifecycle-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

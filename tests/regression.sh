@@ -3338,6 +3338,9 @@ test_enable_failure_restores_old_enforcement_but_stays_fail_open() {
 test_restore_failure_restores_previous_config() {
     local work
     work=$(mktemp -d "$TEST_ROOT/restore-rollback.XXXXXX") || return 1
+    WORK_DIR="$work"
+    LOG_FILE="$work/log"
+    MONITOR_LOCK_FILE="$work/monitor.lock"
     CONFIG_FILE="$work/config"
     BACKUP_CONFIG_FILE="$work/config.disabled.backup"
     RED=''
@@ -3347,7 +3350,9 @@ test_restore_failure_restores_previous_config() {
     printf '%s\n' 'LIMIT_MODE=tc' > "$BACKUP_CONFIG_FILE"
 
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" restore_machine_limit || return 1
-    enable_machine_limit() { return 1; }
+    load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" acquire_monitor_cleanup_lock || return 1
+    load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" release_monitor_cleanup_lock || return 1
+    enable_machine_limit() { printf '%s\n' called >> "$work/enable-calls"; return 1; }
 
     if restore_machine_limit >/dev/null; then
         return 1
@@ -3358,7 +3363,8 @@ test_restore_failure_restores_previous_config() {
     if restore_machine_limit >/dev/null; then
         return 1
     fi
-    assert_absent "$CONFIG_FILE"
+    assert_absent "$CONFIG_FILE" || return 1
+    [ "$(wc -l < "$work/enable-calls")" -eq 2 ]
 }
 
 # shellcheck disable=SC2034,SC2209,SC2317,SC2329
@@ -7606,6 +7612,8 @@ source "$ROOT_DIR/tests/ntc21-regression.sh"
 source "$ROOT_DIR/tests/ntc21-shutdown-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-telegram-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-restore-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

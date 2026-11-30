@@ -1378,7 +1378,9 @@ enable_machine_limit() {
         return 1
     }
     chmod 600 "$enable_backup" 2>/dev/null || true
-    if grep -q '^DISABLED=true$' "$CONFIG_FILE" 2>/dev/null; then
+    # restore 的候选带临时停用标记，原已启用状态仍须保留有效暂停/宽限。
+    if [ "${1:-}" != "--from-enabled-restore" ] &&
+       grep -q '^DISABLED=true$' "$CONFIG_FILE" 2>/dev/null; then
         activation_from_disabled=true
     fi
     if [ -f "$ENFORCEMENT_STATE_FILE" ]; then
@@ -1495,7 +1497,7 @@ restore_machine_limit() {
     local restore_tmp="${CONFIG_FILE}.tmp.$$"
     local rollback_file="${CONFIG_FILE}.restore-backup.$$"
     local had_config=false
-    local operation_from_disabled=false
+    local operation_from_disabled=true
 
     if [ ! -f "$BACKUP_CONFIG_FILE" ]; then
         ui_err "没有找到停用前的备份配置，无法恢复；可运行 sudo ntc config 重新配置。"
@@ -1504,7 +1506,9 @@ restore_machine_limit() {
     fi
 
     if [ -f "$CONFIG_FILE" ]; then
-        grep -q '^DISABLED=true$' "$CONFIG_FILE" 2>/dev/null && operation_from_disabled=true
+        if ! grep -q '^DISABLED=true$' "$CONFIG_FILE" 2>/dev/null; then
+            operation_from_disabled=false
+        fi
         if ! cp "$CONFIG_FILE" "$rollback_file" || ! chmod 600 "$rollback_file" 2>/dev/null; then
             rm -f "$rollback_file"
             ui_err "无法备份当前配置，未执行恢复。"
@@ -1514,20 +1518,35 @@ restore_machine_limit() {
         had_config=true
     fi
 
-    # 恢复配置文件
-    if ! cp "$BACKUP_CONFIG_FILE" "$restore_tmp" || ! chmod 600 "$restore_tmp" 2>/dev/null || ! mv -f "$restore_tmp" "$CONFIG_FILE"; then
-        rm -f "$restore_tmp"
-        rm -f "$rollback_file"
+    # 先在监控锁内发布停用候选，避免 cron 在启用宽限建立前执行备份配置。
+    if ! cp "$BACKUP_CONFIG_FILE" "$restore_tmp" ||
+       ! printf '\nDISABLED=true\n' >> "$restore_tmp" || ! chmod 600 "$restore_tmp" 2>/dev/null; then
+        rm -f "$restore_tmp" "$rollback_file"
         ui_err "备份配置写回失败，未启用监控。"
         ntc_operation_log machine-restore failure
         return 1
     fi
+    if ! acquire_monitor_cleanup_lock; then
+        rm -f "$restore_tmp" "$rollback_file"
+        ui_err "无法取得监控锁，未执行恢复。"
+        ntc_operation_log machine-restore failure
+        return 1
+    fi
+    if ! mv -f "$restore_tmp" "$CONFIG_FILE"; then
+        release_monitor_cleanup_lock
+        rm -f "$restore_tmp" "$rollback_file"
+        ui_err "备份配置写回失败，未启用监控。"
+        ntc_operation_log machine-restore failure
+        return 1
+    fi
+    # 后续 enable 会自行取监控锁并运行 --check，不能持锁调用以免死锁。
+    release_monitor_cleanup_lock
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
     ui_ok "已用停用前的备份覆盖当前配置。"
 
-    # 启用监控
+    # 启用监控，区分原已启用状态与候选的临时停用标记。
     if { $operation_from_disabled && enable_machine_limit --from-disabled-restore; } ||
-       { ! $operation_from_disabled && enable_machine_limit; }; then
+       { ! $operation_from_disabled && enable_machine_limit --from-enabled-restore; }; then
         rm -f "$rollback_file"
         ntc_operation_log machine-restore success
         return 0

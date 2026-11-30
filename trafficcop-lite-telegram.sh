@@ -518,11 +518,11 @@ ntc_date_epoch() {
 # 输出一行：已过天数 总天数 剩余天数 日均 预计期末用量 预计到达阈值的 epoch（0=已达到，-1=本期不会达到）。
 # 期初不足 6 小时按 6 小时折算，避免刚开始几个小时的日均被放大。
 ntc_forecast() {
-    local start_epoch end_epoch now="${5:-}"
+    local start_epoch end_epoch next_date now="${5:-}"
     [ -n "$now" ] || now=$(date +%s)
     start_epoch=$(ntc_date_epoch "$3") || return 1
-    end_epoch=$(ntc_date_epoch "$4") || return 1
-    end_epoch=$((end_epoch + 86400))
+    next_date=$(date -d "$4 next day" +%F 2>/dev/null) || return 1
+    end_epoch=$(ntc_date_epoch "$next_date") || return 1
     [ "$end_epoch" -gt "$start_epoch" ] || return 1
     awk -v u="$1" -v t="$2" -v s="$start_epoch" -v e="$end_epoch" -v n="$now" 'BEGIN {
         if (u !~ /^[0-9]+(\.[0-9]+)?$/ || t !~ /^[0-9]+(\.[0-9]+)?$/ || n !~ /^[0-9]+$/) exit 1
@@ -882,6 +882,36 @@ read_current_crontab() {
 
 # >>> ntc-common:crontab-lock >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/crontab-lock.sh 生成，请改源文件后运行该脚本，勿直接修改。
+# 只按 cron 的执行命令位置识别脚本，保留把脚本路径当参数或注释的外部任务。
+# $1=keep（保留外部任务）或 owned（只取自有任务），其余参数为脚本绝对路径。
+filter_crontab_scripts() {
+    local mode="$1"
+    shift
+    case "$mode" in keep|owned) ;; *) return 2 ;; esac
+    awk -v mode="$mode" '
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                scripts[ARGV[i]] = 1
+                delete ARGV[i]
+            }
+        }
+        function unquote(value) {
+            if (value ~ /^".*"$/) return substr(value, 2, length(value) - 2)
+            return value
+        }
+        function owned(    pos, cmd) {
+            if ($1 ~ /^#/) return 0
+            if ($1 ~ /^@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)$/) pos = 2
+            else if (NF >= 6 && $1 ~ /^[0-9*]/) pos = 6
+            else return 0
+            cmd = unquote($pos)
+            if (cmd == "bash" || cmd == "/bin/bash" || cmd == "/usr/bin/bash") cmd = unquote($(pos + 1))
+            return cmd in scripts
+        }
+        { if ((mode == "owned") == owned()) print }
+    ' "$@"
+}
+
 acquire_root_crontab_lock() {
     mkdir -p "$(dirname "$ROOT_CRONTAB_LOCK_FILE")" || return 1
     exec 7>"$ROOT_CRONTAB_LOCK_FILE" || return 1
@@ -1682,7 +1712,7 @@ send_status_notification() {
 # 同时越过多档只发最高的一档，其余一并记为已发；新周期（PERIOD_START 变化）重新计。
 # 中途新加的、低于已发最高档的档位只记录不补发；限额中途调大时，本期已发过的档位不再重复。
 check_threshold_warnings() {
-    local percent level top=0 crossed="" previous_sent message
+    local percent level top=0 previous_top=0 crossed="" previous_sent message
     local -a levels=()
 
     [ "${WARN_PERCENTS:-off}" != off ] || return 0
@@ -1701,7 +1731,12 @@ check_threshold_warnings() {
     [ "$top" -gt 0 ] || return 0
     previous_sent="$next_warn_sent"
     next_warn_sent=$(merge_warn_levels "$previous_sent" "$crossed")
-    if [[ ",$previous_sent," == *",$top,"* ]]; then
+    IFS=',' read -r -a levels <<< "$previous_sent"
+    for level in "${levels[@]}"; do
+        level=$(ntc_int "$level" 1 99) || continue
+        [ "$level" -le "$previous_top" ] || previous_top="$level"
+    done
+    if [ "$top" -le "$previous_top" ]; then
         return 0
     fi
     message=$(build_threshold_warning_message "$top")
@@ -1846,9 +1881,7 @@ setup_cron() {
         return 1
     fi
     chmod 600 "$crontab_tmp" 2>/dev/null || true
-    if ! awk -v script="$SCRIPT_PATH" '
-        index($0, script) == 0 && $0 !~ /^[[:space:]]*$/ { print }
-    ' <<< "$current_crontab" > "$crontab_tmp" \
+    if ! filter_crontab_scripts keep "$SCRIPT_PATH" <<< "$current_crontab" > "$crontab_tmp" \
         || ! printf '%s\n' "$correct_entry" >> "$crontab_tmp"; then
         rm -f "$crontab_tmp"
         ui_err "生成 crontab 候选内容失败，定时任务未修改。"
@@ -1885,9 +1918,7 @@ remove_telegram_cron() {
         return 1
     fi
     chmod 600 "$crontab_tmp" 2>/dev/null || true
-    if ! awk -v script="$SCRIPT_PATH" '
-        index($0, script) == 0 && $0 !~ /^[[:space:]]*$/ { print }
-    ' <<< "$current_crontab" > "$crontab_tmp"; then
+    if ! filter_crontab_scripts keep "$SCRIPT_PATH" <<< "$current_crontab" > "$crontab_tmp"; then
         rm -f "$crontab_tmp"
         ui_err "生成 crontab 候选内容失败，定时任务未修改。"
         release_root_crontab_lock
@@ -1913,8 +1944,12 @@ telegram_cron_state() {
         printf 'unreadable'
         return 0
     fi
+    if ! current=$(filter_crontab_scripts owned "$SCRIPT_PATH" <<< "$current"); then
+        printf 'unreadable'
+        return 0
+    fi
     while IFS= read -r line; do
-        [[ "$line" == *"$SCRIPT_PATH"* ]] || continue
+        [ -n "$line" ] || continue
         total=$((total + 1))
         [ "$line" != "$entry" ] || exact=$((exact + 1))
     done <<< "$current"
@@ -2027,7 +2062,7 @@ read_monitor_health() {
 # 监控异常提醒：监控报告错误，或健康状态长时间未更新（cron 未运行、脚本被删等）时提醒，
 # 按 MONITOR_ALERT_INTERVAL 限频；恢复后发送一次“已恢复”。监控被主动禁用时不提醒。
 check_monitor_health() {
-    local reason="" now last_alert=0
+    local reason="" now last_alert=0 previous_alert="" had_alert=false tmp_file
     read_monitor_health || return 0
     if [ "$MONITOR_HEALTH" = disabled ]; then
         rm -f "$MONITOR_ALERT_STATE_FILE"
@@ -2051,17 +2086,38 @@ check_monitor_health() {
         return 0
     fi
     now=$(date +%s) || return 1
-    last_alert=$(cat "$MONITOR_ALERT_STATE_FILE" 2>/dev/null || echo 0)
+    if [ -e "$MONITOR_ALERT_STATE_FILE" ]; then
+        previous_alert=$(cat "$MONITOR_ALERT_STATE_FILE" 2>/dev/null) || return 1
+        had_alert=true
+    fi
+    last_alert="$previous_alert"
     [[ "$last_alert" =~ ^[0-9]+$ ]] || last_alert=0
     [ $((now - last_alert)) -ge "$MONITOR_ALERT_INTERVAL" ] || return 0
-    if telegram_send_message "⚠️ [${MACHINE_NAME}]流量监控异常：${reason}%0A限速/关机判断可能未执行，请尽快检查。"; then
-        local tmp_file="${MONITOR_ALERT_STATE_FILE}.tmp.$$"
-        printf '%s\n' "$now" > "$tmp_file" && chmod 600 "$tmp_file" 2>/dev/null; mv -f "$tmp_file" "$MONITOR_ALERT_STATE_FILE"
-        log_cron "监控异常提醒发送成功"
-    else
-        log_cron "监控异常提醒发送失败，将在下次任务重试"
+    # 与其他自动通知一致：先保存去重记录，发送失败再撤回。
+    tmp_file="${MONITOR_ALERT_STATE_FILE}.tmp.$$"
+    if ! { printf '%s\n' "$now" > "$tmp_file" && chmod 600 "$tmp_file" &&
+           mv -f "$tmp_file" "$MONITOR_ALERT_STATE_FILE"; }; then
+        rm -f "$tmp_file"
+        log_cron "监控异常提醒状态写入失败，本轮不发送（避免重复推送）"
         return 1
     fi
+    if telegram_send_message "⚠️ [${MACHINE_NAME}]流量监控异常：${reason}%0A限速/关机判断可能未执行，请尽快检查。"; then
+        log_cron "监控异常提醒发送成功"
+        return 0
+    fi
+    if $had_alert; then
+        if ! { printf '%s\n' "$previous_alert" > "$tmp_file" && chmod 600 "$tmp_file" &&
+               mv -f "$tmp_file" "$MONITOR_ALERT_STATE_FILE"; }; then
+            rm -f "$tmp_file"
+            log_cron "监控异常提醒发送失败，撤回限频记录也失败"
+            return 1
+        fi
+    elif ! rm -f "$MONITOR_ALERT_STATE_FILE"; then
+        log_cron "监控异常提醒发送失败，撤回限频记录也失败"
+        return 1
+    fi
+    log_cron "监控异常提醒发送失败，将在下次任务重试"
+    return 1
 }
 
 # 生成并发送一份日报（cron 定时与手动共用），结果写入 DAILY_REPORT_RESULT：
@@ -2072,7 +2128,7 @@ daily_report() {
 
     DAILY_REPORT_RESULT=failed
     if ! read_current_traffic_state; then
-        if read_monitor_health && [ "$MONITOR_HEALTH" != ok ]; then
+        if read_monitor_health && { [ "$MONITOR_HEALTH" != ok ] || [ "$MONITOR_HEALTH_AGE" -gt "$MONITOR_STALE_SECONDS" ]; }; then
             why="${MONITOR_HEALTH_REASON:-监控未运行}"
             if [ "$MONITOR_HEALTH" = disabled ]; then
                 why="监控已停用"
@@ -2104,10 +2160,10 @@ daily_report() {
 # cron：到了报告时间（REPORT_TIMEZONE）且今天还没发过就发日报。先写「今天已发」再发送，发送失败再撤回：
 # 记录写不进去时宁可不发，也不会每分钟重复推送。
 run_cron_daily_report() {
-    local current_time current_date last_report_date
+    local current_time current_date last_report_date clock_snapshot
 
-    current_time=$(TZ="$REPORT_TIMEZONE" date +%H:%M)
-    current_date=$(TZ="$REPORT_TIMEZONE" date +%Y-%m-%d)
+    clock_snapshot=$(TZ="$REPORT_TIMEZONE" date '+%H:%M %Y-%m-%d') || return 1
+    read -r current_time current_date <<< "$clock_snapshot"
     last_report_date=$(cat "$LAST_DAILY_REPORT_FILE" 2>/dev/null || true)
     if [[ "$current_time" < "$DAILY_REPORT_TIME" ]] || [ "$last_report_date" = "$current_date" ]; then
         return 0

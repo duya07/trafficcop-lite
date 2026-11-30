@@ -56,6 +56,9 @@ load_function() {
         eval "$function_body"
     fi
     case "$2" in
+        setup_crontab|setup_cron|remove_telegram_cron|remove_lite_cron|remove_cron_job|add_cron_job|telegram_cron_state)
+            load_function "$1" filter_crontab_scripts 2>/dev/null || true
+            ;;
         apply_tc_limit|clear_owned_tc_rules_locked|recover_owned_tc_hierarchy|tc_self_check|owned_tc_limit_active)
             for helper in tc_file_is_secure dog_ingress_redirect_complete tc_dog_ifb_device \
                 tc_base_class_snapshot tc_restore_base_snapshot tc_update_dog_ifb tc_verify_dog_ifb; do
@@ -2765,19 +2768,21 @@ test_self_check_full_invocation_preserves_generic_log() {
     candidate="$work/trafficcop-lite-monitor.sh"
 
     sed \
-        -e "s#^if \[ \"\$(id -u)\" -ne 0 \]; then#if false; then#" \
+        -e 's#^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" \]\] && \[ "\$(id -u)" -ne 0 \]; then#if false; then#' \
         -e "s#^WORK_DIR=.*#WORK_DIR=\"$work\"#" \
         -e "s#^DOG_CONFIG_FILE=.*#DOG_CONFIG_FILE=\"$work/dog-config.json\"#" \
         -e "s#^DOG_TC_OWNER_FILE=.*#DOG_TC_OWNER_FILE=\"$work/dog-owner\"#" \
         -e 's#^TC_BIN=.*#TC_BIN=true#' \
         "$MONITOR_SCRIPT" > "$candidate" || return 1
+    grep -q '^if false; then' "$candidate" || return 1
     chmod 700 "$candidate" || return 1
     printf '%s\n' seed-line > "$work/traffic_monitor.log"
     cp "$work/traffic_monitor.log" "$work/expected" || return 1
 
     for mode in --self-check --tc-self-check; do
         TRAFFIC_TOOLS_TC_LOCK_FILE="$work/tc.lock" \
-            bash "$candidate" "$mode" lo >/dev/null 2>&1 || true
+            bash "$candidate" "$mode" lo > "$work/out" 2>&1 || return 1
+        grep -Fxq 'TC_SELF_CHECK=OK INTERFACE=lo MODEL=absent' "$work/out" || return 1
         cmp -s "$work/expected" "$work/traffic_monitor.log" || return 1
     done
 }
@@ -6470,6 +6475,7 @@ test_tg20_daily_report_schedule_and_manual() {
     date() {
         case "$*" in
             +%H:%M) cat "$work/now" ;;
+            '+%H:%M %Y-%m-%d') printf '%s 2026-11-25\n' "$(cat "$work/now")" ;;
             +%Y-%m-%d) printf '%s\n' 2026-11-25 ;;
             *) command date "$@" ;;
         esac
@@ -7593,6 +7599,13 @@ run_test 'machine-limit enable keeps an active pause or grace when already enabl
 run_test 'machine-limit status shows disabled instead of a stale cron error (2.0)' test_ml_status_when_disabled_has_no_stale_error
 run_test 'machine-limit failure messages match what actually happened (2.0)' test_ml_failure_messages_match_what_happened
 # ── end 2.0 machine-limit ──
+
+# shellcheck source=tests/ntc21-regression.sh
+source "$ROOT_DIR/tests/ntc21-regression.sh"
+# shellcheck source=tests/ntc21-shutdown-regression.sh
+source "$ROOT_DIR/tests/ntc21-shutdown-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-telegram-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

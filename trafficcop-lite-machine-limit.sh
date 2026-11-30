@@ -117,6 +117,36 @@ read_current_crontab() {
 
 # >>> ntc-common:crontab-lock >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/crontab-lock.sh 生成，请改源文件后运行该脚本，勿直接修改。
+# 只按 cron 的执行命令位置识别脚本，保留把脚本路径当参数或注释的外部任务。
+# $1=keep（保留外部任务）或 owned（只取自有任务），其余参数为脚本绝对路径。
+filter_crontab_scripts() {
+    local mode="$1"
+    shift
+    case "$mode" in keep|owned) ;; *) return 2 ;; esac
+    awk -v mode="$mode" '
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                scripts[ARGV[i]] = 1
+                delete ARGV[i]
+            }
+        }
+        function unquote(value) {
+            if (value ~ /^".*"$/) return substr(value, 2, length(value) - 2)
+            return value
+        }
+        function owned(    pos, cmd) {
+            if ($1 ~ /^#/) return 0
+            if ($1 ~ /^@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)$/) pos = 2
+            else if (NF >= 6 && $1 ~ /^[0-9*]/) pos = 6
+            else return 0
+            cmd = unquote($pos)
+            if (cmd == "bash" || cmd == "/bin/bash" || cmd == "/usr/bin/bash") cmd = unquote($(pos + 1))
+            return cmd in scripts
+        }
+        { if ((mode == "owned") == owned()) print }
+    ' "$@"
+}
+
 acquire_root_crontab_lock() {
     mkdir -p "$(dirname "$ROOT_CRONTAB_LOCK_FILE")" || return 1
     exec 7>"$ROOT_CRONTAB_LOCK_FILE" || return 1
@@ -220,12 +250,12 @@ pending_shutdown_matches_owned_state() {
     if command -v busctl >/dev/null 2>&1; then
         wall_state=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
             org.freedesktop.login1.Manager WallMessage 2>/dev/null || true)
-        if [ -n "$wall_state" ] && grep -Fq "$task_token" <<< "$wall_state"; then
+        if [ -n "$wall_state" ] && grep -Fq "TrafficCop-Lite[$task_token]" <<< "$wall_state"; then
             return 0
         fi
     fi
     if [ -r "${SYSTEMD_SHUTDOWN_SCHEDULED_FILE:-/run/systemd/shutdown/scheduled}" ] &&
-       grep -Fq "$task_token" "${SYSTEMD_SHUTDOWN_SCHEDULED_FILE:-/run/systemd/shutdown/scheduled}" 2>/dev/null; then
+       grep -Fq "TrafficCop-Lite[$task_token]" "${SYSTEMD_SHUTDOWN_SCHEDULED_FILE:-/run/systemd/shutdown/scheduled}" 2>/dev/null; then
         return 0
     fi
     return 1
@@ -794,11 +824,11 @@ ntc_date_epoch() {
 # 输出一行：已过天数 总天数 剩余天数 日均 预计期末用量 预计到达阈值的 epoch（0=已达到，-1=本期不会达到）。
 # 期初不足 6 小时按 6 小时折算，避免刚开始几个小时的日均被放大。
 ntc_forecast() {
-    local start_epoch end_epoch now="${5:-}"
+    local start_epoch end_epoch next_date now="${5:-}"
     [ -n "$now" ] || now=$(date +%s)
     start_epoch=$(ntc_date_epoch "$3") || return 1
-    end_epoch=$(ntc_date_epoch "$4") || return 1
-    end_epoch=$((end_epoch + 86400))
+    next_date=$(date -d "$4 next day" +%F 2>/dev/null) || return 1
+    end_epoch=$(ntc_date_epoch "$next_date") || return 1
     [ "$end_epoch" -gt "$start_epoch" ] || return 1
     awk -v u="$1" -v t="$2" -v s="$start_epoch" -v e="$end_epoch" -v n="$now" 'BEGIN {
         if (u !~ /^[0-9]+(\.[0-9]+)?$/ || t !~ /^[0-9]+(\.[0-9]+)?$/ || n !~ /^[0-9]+$/) exit 1
@@ -1087,7 +1117,7 @@ remove_cron_job() {
         return 1
     fi
     chmod 600 "$crontab_tmp" 2>/dev/null || true
-    if ! awk -v script="$SCRIPT_PATH" 'index($0, script) == 0 { print }' \
+    if ! filter_crontab_scripts keep "$SCRIPT_PATH" \
         <<< "$current_crontab" > "$crontab_tmp"; then
         rm -f "$crontab_tmp"
         ui_err "生成新的定时任务列表失败，未改动。"
@@ -1100,12 +1130,11 @@ remove_cron_job() {
         release_root_crontab_lock
         return 1
     fi
-    rm -f "$crontab_tmp"
     # 停用中途失败时据此决定要不要把定时任务加回去（原来没有就不凭空加）。
-    if awk -v script="$SCRIPT_PATH" 'index($0, script) > 0 { found = 1 } END { exit !found }' \
-        <<< "$current_crontab"; then
+    if [ "$(< "$crontab_tmp")" != "$current_crontab" ]; then
         CRON_JOB_REMOVED=true
     fi
+    rm -f "$crontab_tmp"
 
     release_root_crontab_lock
     if [ "$CRON_JOB_REMOVED" = true ]; then
@@ -1135,9 +1164,7 @@ add_cron_job() {
         return 1
     fi
     chmod 600 "$crontab_tmp" 2>/dev/null || true
-    if ! awk -v script="$SCRIPT_PATH" '
-        index($0, script) == 0 && $0 !~ /^[[:space:]]*$/ { print }
-    ' <<< "$current_crontab" > "$crontab_tmp" \
+    if ! filter_crontab_scripts keep "$SCRIPT_PATH" <<< "$current_crontab" > "$crontab_tmp" \
         || ! printf '%s\n' "$cron_entry" >> "$crontab_tmp"; then
         rm -f "$crontab_tmp"
         ui_err "生成新的定时任务列表失败，未改动。"

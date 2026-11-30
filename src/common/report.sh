@@ -22,11 +22,11 @@ ntc_date_epoch() {
 # 输出一行：已过天数 总天数 剩余天数 日均 预计期末用量 预计到达阈值的 epoch（0=已达到，-1=本期不会达到）。
 # 期初不足 6 小时按 6 小时折算，避免刚开始几个小时的日均被放大。
 ntc_forecast() {
-    local start_epoch end_epoch now="${5:-}"
+    local start_epoch end_epoch next_date now="${5:-}"
     [ -n "$now" ] || now=$(date +%s)
     start_epoch=$(ntc_date_epoch "$3") || return 1
-    end_epoch=$(ntc_date_epoch "$4") || return 1
-    end_epoch=$((end_epoch + 86400))
+    next_date=$(date -d "$4 next day" +%F 2>/dev/null) || return 1
+    end_epoch=$(ntc_date_epoch "$next_date") || return 1
     [ "$end_epoch" -gt "$start_epoch" ] || return 1
     awk -v u="$1" -v t="$2" -v s="$start_epoch" -v e="$end_epoch" -v n="$now" 'BEGIN {
         if (u !~ /^[0-9]+(\.[0-9]+)?$/ || t !~ /^[0-9]+(\.[0-9]+)?$/ || n !~ /^[0-9]+$/) exit 1

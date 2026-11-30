@@ -1,5 +1,5 @@
 #!/bin/bash
-# Dog 2.x + TrafficCop Lite 1.2 统一 HTB 真实内核集成测试。
+# Dog 2.x + TrafficCop Lite 2.1 统一 HTB 真实内核集成测试。
 #
 # 运行在独立网络命名空间（unshare -n）中，使用真实的 tc/nft/ifb；Dog 一律通过公开 CLI 操作，
 # 两者通过 Dog 写出的 tc-interop.json 清单协作。会加载 sch_htb、cls_fw、cls_flower、ifb 等
@@ -126,7 +126,6 @@ source <(sed \
     -e "s#^WORK_DIR=.*#WORK_DIR=\"$NTC_WORK_DIR\"#" \
     -e "s#^DOG_CONFIG_FILE=.*#DOG_CONFIG_FILE=\"$DOG_TEST_CONFIG_FILE\"#" \
     -e "s#^DOG_TC_OWNER_FILE=.*#DOG_TC_OWNER_FILE=\"$DOG_OWNER_FILE\"#" \
-    -e '/^# 执行主函数/,$d' \
     "$NTC_SCRIPT")
 
 # LIMIT_MODE / DISABLED 等变量由上面 source 进来的 NTC 函数读取（下方对应行已禁用 SC2034）。
@@ -181,7 +180,7 @@ bash -c '
     work_dir="$2"
     monitor_script="$3"
     # shellcheck disable=SC1090
-    source <(sed "/^# 主程序/,\$d" "$machine_script")
+    source "$machine_script"
     WORK_DIR="$work_dir"
     CONFIG_FILE="$WORK_DIR/traffic_monitor_config.txt"
     BACKUP_CONFIG_FILE="$CONFIG_FILE.disabled.backup"

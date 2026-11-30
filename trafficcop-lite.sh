@@ -49,7 +49,7 @@ RAW_BASE="${RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${BRANCH}}"
     BOLD_CYAN='\033[1;36m'
     DIM='\033[2m'
     NC='\033[0m'
-    if [ ! -t 1 ] || [ -n "${NO_COLOR+x}" ] || [ "${TERM:-dumb}" = dumb ]; then
+    if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ] || [ "${TERM:-dumb}" = dumb ]; then
         RED='' GREEN='' YELLOW='' BLUE='' PURPLE='' CYAN='' WHITE='' BOLD='' BOLD_CYAN='' DIM='' NC=''
     fi
     UI_RULE_MAX=76
@@ -356,7 +356,7 @@ ui_menu_groups() {
     done
     cell=$((4 + lw + 4))   # 左列：编号“ 1. ”4 列 + 最长文字 + 列间距
     if [ $((3 + cell + 4 + rw)) -le "$columns" ]; then
-        printf '   %b%s%s%b\n' "$DIM" "$(ui_pad "$left" "$cell")" "$right" "$NC"
+        printf '   %b%s%s%b\n' "$BOLD" "$(ui_pad "$left" "$cell")" "$right" "$NC"
         rows=$(( split > n - split ? split : n - split ))
         for ((i = 0; i < rows; i++)); do
             printf '   '
@@ -374,23 +374,33 @@ ui_menu_groups() {
             printf '\n'
         done
     else
-        printf '   %b%s%b\n' "$DIM" "$left" "$NC"
+        printf '   %b%s%b\n' "$BOLD" "$left" "$NC"
         for ((i = 0; i < split; i++)); do ui_option $((i + 1)) "${labels[i]}"; done
-        printf '   %b%s%b\n' "$DIM" "$right" "$NC"
+        printf '\n   %b%s%b\n' "$BOLD" "$right" "$NC"
         for ((i = split; i < n; i++)); do ui_option $((i + 1)) "${labels[i]}"; done
     fi
 }
 
 # 清屏只在交互终端、非 dumb、未设置 NO_COLOR 时进行（clear 输出的是控制序列）。
 menu_clear() {
-    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR+x}" ]; then clear 2>/dev/null || true; fi
+    if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ -z "${NO_COLOR:-}" ]; then clear 2>/dev/null || true; fi
 }
 
-# 状态级别对应的颜色（与 ntc_overall_status 的级别一致）：ok 绿、warn 黄、err 红，其余变暗。
+# 状态符号与颜色分开，禁色终端仍能区分状态。
+ui_level_symbol() {
+    case "${1:-}" in
+        ok) printf '●' ;;
+        warn) printf '▲' ;;
+        err) printf '■' ;;
+        *) printf '○' ;;
+    esac
+}
+
+# 状态级别对应的颜色（与 ntc_overall_status 的级别一致）：ok 绿、warn/idle 黄、err 红，其余变暗。
 ui_level_color() {
     case "${1:-}" in
         ok) printf '%s' "$GREEN" ;;
-        warn) printf '%s' "$YELLOW" ;;
+        warn|idle) printf '%s' "$YELLOW" ;;
         err) printf '%s' "$RED" ;;
         *) printf '%s' "$DIM" ;;
     esac
@@ -1248,9 +1258,15 @@ dependency_cli() {
 dependency_menu() {
     local choice scope
     while true; do
-        printf '\n=== 依赖检测、安装与卸载 ===\n'
+        ui_title '依赖检测、安装与卸载'
         dependency_report all || true
-        printf ' 1. 检测全部依赖（只读）\n 2. 仅安装缺失依赖\n 3. 查看本脚本新增包账本\n 4. 卸载依赖\n 0. 返回\n'
+        printf '\n'
+        ui_option 1 '检测全部依赖（只读）'
+        ui_option 2 '仅安装缺失依赖'
+        ui_option 3 '查看本脚本新增包账本'
+        ui_option 4 '卸载依赖'
+        ui_rule
+        ui_option 0 '返回'
         read -r -p '请选择 [0-4]：' choice || return 0
         case "$choice" in
             1) dependency_report all || true ;;
@@ -1344,9 +1360,12 @@ dependency_host_menu() {
     manager=$(dependency_package_manager) || { dependency_error '未识别支持的包管理器。'; return 1; }
     if [ "$manager" = apt-get ]; then dependency_menu; return $?; fi
     while true; do
-        printf '\n=== 依赖检测与安装 ===\n'
+        ui_title '依赖检测与安装'
         dependency_non_apt_report "$manager" || true
-        printf ' 1. 仅安装缺失依赖\n 0. 返回\n'
+        printf '\n'
+        ui_option 1 '仅安装缺失依赖'
+        ui_rule
+        ui_option 0 '返回'
         read -r -p '请选择 [0-1]：' choice || return 0
         case "$choice" in 1) dependency_install_for_host false || true ;; 0) return 0 ;; *) printf '无效选择。\n' ;; esac
     done
@@ -2447,7 +2466,12 @@ show_dashboard() {
         fi
         if until=$(ntc_date_epoch "$pend"); then
             left_text=$(awk -v e="$((until + 86400))" -v n="$now" 'BEGIN { printf "%.2f", (e - n) / 86400 }')
-            summary+="，还剩 $(ntc_days_left_text "$left_text")"
+            left_text=$(ntc_days_left_text "$left_text")
+            if [[ "$left_text" == 不到* ]]; then
+                summary+="，还剩${left_text}"
+            else
+                summary+="，还剩 ${left_text}"
+            fi
         fi
 
         cron_entry=false
@@ -2458,6 +2482,7 @@ show_dashboard() {
         IFS=$'\t' read -r level word detail < <(ntc_overall_status "$disabled" "$cron_ok" "$cron_entry" \
             "$WORK_DIR/monitor_health" "$status" "$speed" "$until" "$now")
         color=$(ui_level_color "$level")
+        word="$(ui_level_symbol "$level") ${word#* }"
         if [ -z "$detail" ]; then
             ui_row "$color" "$word" "$summary"
         else

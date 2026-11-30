@@ -7634,6 +7634,8 @@ source "$ROOT_DIR/tests/ntc21-restore-regression.sh"
 source "$ROOT_DIR/tests/ntc21-accounting-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-lifecycle-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-ui-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

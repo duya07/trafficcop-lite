@@ -406,9 +406,15 @@ dependency_cli() {
 dependency_menu() {
     local choice scope
     while true; do
-        printf '\n=== 依赖检测、安装与卸载 ===\n'
+        ui_title '依赖检测、安装与卸载'
         dependency_report all || true
-        printf ' 1. 检测全部依赖（只读）\n 2. 仅安装缺失依赖\n 3. 查看本脚本新增包账本\n 4. 卸载依赖\n 0. 返回\n'
+        printf '\n'
+        ui_option 1 '检测全部依赖（只读）'
+        ui_option 2 '仅安装缺失依赖'
+        ui_option 3 '查看本脚本新增包账本'
+        ui_option 4 '卸载依赖'
+        ui_rule
+        ui_option 0 '返回'
         read -r -p '请选择 [0-4]：' choice || return 0
         case "$choice" in
             1) dependency_report all || true ;;

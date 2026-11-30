@@ -57,6 +57,9 @@ load_function() {
         eval "$function_body"
     fi
     case "$2" in
+        config_wizard_collect|config_set_cli)
+            load_function "$1" config_start_day_note || return 1
+            ;;
         setup_crontab|setup_cron|remove_telegram_cron|remove_lite_cron|remove_cron_job|add_cron_job|telegram_cron_state)
             load_function "$1" filter_crontab_scripts 2>/dev/null || true
             ;;
@@ -7636,6 +7639,8 @@ source "$ROOT_DIR/tests/ntc21-accounting-regression.sh"
 source "$ROOT_DIR/tests/ntc21-lifecycle-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-ui-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-features-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

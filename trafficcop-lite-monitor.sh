@@ -5648,6 +5648,13 @@ list_interfaces() {
     ip -o link show 2>/dev/null | awk -F': ' '{ sub(/@.*/, "", $2) } $2 != "lo" { printf "%s%s", sep, $2; sep = " " }'
 }
 
+# 起始日已校验并归一化；大于28日的账期可能夹到小月月末，只提示不改变日期规则。
+config_start_day_note() {
+    case "${1:-}" in
+        29|30|31) printf '%s\n' '小月没有这一天，会在当月最后一天结算' ;;
+    esac
+}
+
 # 向导第 1 步：只收集答案，不改动任何东西。答案写入 MAIN_INTERFACE、TRAFFIC_* 等配置变量；
 # 已有配置时每项默认取当前值。只有读到输入结束（EOF）才返回 1，输入不合法会重问。
 config_wizard_collect() {
@@ -5711,6 +5718,7 @@ config_wizard_collect() {
         PERIOD_START_MONTH=1
     fi
     ui_read_int PERIOD_START_DAY "    每期从几号开始（没有这一天的月份按月末算）" "${PERIOD_START_DAY:-1}" 1 31 || return 1
+    config_start_day_note "$PERIOD_START_DAY"
 
     printf '\n'
     ui_option 1 "GB" "十进制，1 GB = 1000³ 字节，服务商通常这样计"
@@ -6227,6 +6235,7 @@ config_set_cli() {
         return 0
     fi
 
+    config_start_day_note "$PERIOD_START_DAY"
     config_prepare_vnstat || return 1
     if ! preview_usage=$(get_traffic_usage 2>/dev/null) || ! is_decimal "$preview_usage"; then
         ui_err "无法按新配置读取本期流量（vnStat 数据暂不可用），未保存。"

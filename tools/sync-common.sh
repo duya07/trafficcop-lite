@@ -11,7 +11,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 COMMON_DIR="$ROOT/src/common"
 SCRIPTS=(trafficcop-lite.sh trafficcop-lite-monitor.sh trafficcop-lite-telegram.sh trafficcop-lite-machine-limit.sh)
 
-mode=write
+mode="write"
 case "${1:-}" in
     --check) mode=check ;;
     '') ;;

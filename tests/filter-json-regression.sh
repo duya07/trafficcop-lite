@@ -15,6 +15,8 @@ test_single_port_filter_json_excludes_unrelated_fw_printer() {
         {protocol:"ipv6",kind:"flower",options:{classid:"1:1000",keys:({ip_proto:$proto} + {(.):3265})}}
     )) | add') || return 1
     TC_BIN=mock_scoped_filter_json
+    # 由真实 TC 查询函数经 TC_BIN 间接调用。
+    # shellcheck disable=SC2329
     mock_scoped_filter_json() {
         [ "$fail_query" = false ] || return 55
         case " $* " in

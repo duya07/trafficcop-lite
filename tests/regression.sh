@@ -2778,6 +2778,8 @@ test_self_check_full_invocation_preserves_generic_log() {
     work=$(mktemp -d "$TEST_ROOT/self-check-process.XXXXXX") || return 1
     candidate="$work/trafficcop-lite-monitor.sh"
 
+    # 替换源码中的字面 root 守卫，不能在夹具生成时展开变量。
+    # shellcheck disable=SC2016
     sed \
         -e 's#^if \[\[ "\${BASH_SOURCE\[0\]}" == "\$0" \]\] && \[ "\$(id -u)" -ne 0 \]; then#if false; then#' \
         -e "s#^WORK_DIR=.*#WORK_DIR=\"$work\"#" \
@@ -3873,7 +3875,10 @@ test_tc_recovery_unit_ownership_is_fail_closed() {
     grep -Fq 'bash "$ntc_monitor" --tc-recover-owned "$mode" || result=1' "$TC_RECOVERY_RUNNER" || return 1
     # shellcheck disable=SC2016
     grep -Fq 'exit "$result"' "$TC_RECOVERY_RUNNER" || return 1
+    # shellcheck disable=SC2016
     extract_function "$ROOT_DIR/trafficcop-lite.sh" uninstall_lite |
+        grep -Fq 'uninstall_lite_locked || status=$?' || return 1
+    extract_function "$ROOT_DIR/trafficcop-lite.sh" uninstall_lite_locked |
         grep -Fq 'if ! cleanup_tc_recovery_files_if_unused'
 }
 

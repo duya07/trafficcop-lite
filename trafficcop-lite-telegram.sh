@@ -2088,7 +2088,9 @@ check_monitor_health() {
     now=$(date +%s) || return 1
     if [ -e "$MONITOR_ALERT_STATE_FILE" ]; then
         previous_alert=$(cat "$MONITOR_ALERT_STATE_FILE" 2>/dev/null) || return 1
-        had_alert=true
+        if [[ "$previous_alert" =~ ^[0-9]+$ ]]; then
+            had_alert=true
+        fi
     fi
     last_alert="$previous_alert"
     [[ "$last_alert" =~ ^[0-9]+$ ]] || last_alert=0

@@ -210,6 +210,29 @@ test_ntc21_telegram_daily_uses_one_clock_snapshot() {
     assert_absent "$work/sent"
 }
 
+test_ntc21_telegram_invalid_alert_marker_is_not_restored() {
+    local work fixture_epoch invalid
+    work=$(mktemp -d "$TEST_ROOT/ntc21-tg-invalid-alert.XXXXXX") || return 1
+    ntc21_tg_fixture "$work" || return 1
+    fixture_epoch=$(command date +%s)
+    date() {
+        if [ "$*" = +%s ]; then printf '%s\n' "$fixture_epoch"; else command date "$@"; fi
+    }
+    printf 'HEALTH=error\nREASON=fixture-error\nUPDATED_EPOCH=%s\n' "$fixture_epoch" > "$MONITOR_HEALTH_FILE"
+    for invalid in '' 'fixture-corrupt-marker'; do
+        printf '%s' "$invalid" > "$MONITOR_ALERT_STATE_FILE"
+        touch "$work/send-fails"
+        if check_monitor_health; then return 1; fi
+        assert_absent "$MONITOR_ALERT_STATE_FILE" || return 1
+        rm -f "$work/send-fails"
+        check_monitor_health || return 1
+        assert_file_content "$fixture_epoch" "$MONITOR_ALERT_STATE_FILE" || return 1
+        check_monitor_health || return 1
+    done
+    [ "$(grep -c '流量监控异常' "$work/sent")" = 2 ]
+}
+
+run_test 'Telegram invalid health alert markers are removed after a failed send (2.1)' test_ntc21_telegram_invalid_alert_marker_is_not_restored
 run_test 'Telegram lower warning levels never repeat after a higher alert (2.1)' test_ntc21_telegram_lower_thresholds_do_not_repeat
 run_test 'Telegram health alerts persist the rate-limit state before sending and roll back failures (2.1)' test_ntc21_telegram_health_alert_state_is_transactional
 run_test 'Telegram stale last-ok health sends one unavailable daily report (2.1)' test_ntc21_telegram_stale_ok_health_gets_unavailable_daily

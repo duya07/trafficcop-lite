@@ -9,6 +9,7 @@ MONITOR_SCRIPT="$ROOT_DIR/trafficcop-lite-monitor.sh"
 TELEGRAM_SCRIPT="$ROOT_DIR/trafficcop-lite-telegram.sh"
 TEST_ROOT=$(mktemp -d)
 export TRAFFICCOP_LIFECYCLE_LOCK_FILE="$TEST_ROOT/lifecycle.lock"
+export TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$TEST_ROOT/shared-crontab.lock"
 WORK_DIR="$TEST_ROOT/default-audit"
 PASSED=0
 FAILED=0
@@ -7641,6 +7642,8 @@ source "$ROOT_DIR/tests/ntc21-lifecycle-regression.sh"
 source "$ROOT_DIR/tests/ntc21-ui-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-features-regression.sh"
+# shellcheck disable=SC1091
+source "$ROOT_DIR/tests/ntc21-crontab-regression.sh"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

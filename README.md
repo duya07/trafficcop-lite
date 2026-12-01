@@ -434,7 +434,7 @@ sudo ntc uninstall
 - 脚本会安装依赖、写入 crontab，并可能配置 TC 限速或关机模式，请先在测试机确认。
 - TC 模式直接管理统一 HTB（`traffic-tools-unified-htb-v1`）：`1:1` 实施整机上限，`1:30` 承接默认流量，并保留 Dog 的端口子类。NTC 可单独安装；与 Dog 并存时在可验证的层级中原地协调，安装顺序不限。`1:1`、`1:30` 以外的类或过滤器一律视为 Dog 的端口限速，NTC 不会删除。
 - IFB 协作首次使用 Dog 的网卡/机器归属标记、可信配置、`ifb0` 设备类型及现有 class/filter/双栈 redirect 验证运行态；同步成功后在 `tc_limit_state` 中记录可选的 `IFB_INTERFACE=ifb0`。NTC 不创建、不接管未知 IFB，也不删除 Dog 的入向对象；无法验证的归属或链路会保留原规则和状态并报错，须先修复 Dog。
-- NTC 与 Dog 各自使用自己的 root crontab 锁；只有修改同一内核 TC 层级时共用 `/run/lock/traffic-tools-tc.lock`。
+- NTC 与 Dog 保留各自的 root crontab 锁；NTC 2.1 / Dog 2.2 起，读改写 crontab 时还会最后获取 `/run/lock/traffic-tools-crontab.lock`（最多等30秒，先释放共享锁再释放自身锁）。测试可用 `TRAFFIC_TOOLS_CRONTAB_LOCK_FILE` 覆写；与不参与新锁的旧版混用时行为与旧版相同。修改同一内核 TC 层级仍共用 `/run/lock/traffic-tools-tc.lock`。
 - 外部程序重建 root qdisc 后，仪表盘会报告 TC 冲突，每分钟的检查也会拒绝覆盖。菜单 `9` 可在明确确认（输入 `REBUILD`）后删除冲突并只重建 Dog/NTC，不会保留任何第三方规则。
 - 可选的 `traffic-tools-tc-recovery.service`（与 Dog 共用，默认关闭）只在开机网络就绪后执行一次；它只接受默认/缺失 qdisc 或已识别的 Dog/NTC 统一层级，遇到外部或未知 root qdisc 会拒绝自动接管。运行期间若 root qdisc 再次被其他程序覆盖，需要再次手动恢复；建议关闭其他 TC 管理服务。
 - 若状态记录与当前 qdisc 不一致，脚本会按外部规则处理并停止自动覆盖。停止服务、卸载时，未标记的 TC 规则和计划关机会要求确认后才处理。
@@ -493,7 +493,7 @@ sudo DOG_SCRIPT=/path/to/port-traffic-dog.sh bash tests/integration-netns.sh
 20. Telegram 交互菜单不再长期占用任务锁，定时任务与手动发送仍保持互斥。
 21. vnStat 保留期配置与覆盖起点标记同步提交，配置替换失败时会恢复旧标记。
 22. 取消计划关机前会核对 boot ID；重启后的陈旧标记不会取消本次开机由其他工具创建的关机任务。旧标记无法验证归属时会保留系统任务并停止自动清理。
-23. 所有 root crontab 读改写使用 TrafficCop Lite 自身的 `/etc/trafficcop-lite/root-crontab.lock`；它不依赖也不占用 Port Traffic Dog 的 cron 锁。
+23. 所有 root crontab 读改写使用 TrafficCop Lite 自身的 `/etc/trafficcop-lite/root-crontab.lock`；它不依赖也不占用 Port Traffic Dog 的 cron 锁。2.1 起额外按“自身锁→共享锁”的顺序获取 `/run/lock/traffic-tools-crontab.lock`，与Dog 2.2串行读改写，按相反顺序释放。
 24. TC 模式直接管理 `traffic-tools-unified-htb-v1`：`1:1` 实施整机上限，`1:30` 承接默认流量，并保留 Dog 的端口子类。TrafficCop Lite 可单独安装；日常应用在可验证的 Dog 层级中原地协调，共享恢复入口在两者并存时按顺序调用两边的恢复接口，安装顺序不限。
 25. 主页只读显示 TC 状态；用户明确确认后，可删除冲突 root 并按 Dog/NTC 现有状态重建。第三方 TC 配置不会被识别、迁移或保留。
 26. Dog 与 NTC 共用唯一的 `traffic-tools-tc-recovery.service`。服务默认关闭；启用后在网络就绪时执行一次，不使用固定延迟，也不做运行期高频抢占。

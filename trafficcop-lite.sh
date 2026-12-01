@@ -3063,6 +3063,7 @@ TrafficCop Lite（NTC）v$SCRIPT_VERSION：按月/季/年统计整机流量，�
 
   （无命令）                 打开菜单
   status [--json]            状态：用量、阈值、预测、执行状态、TC、定时任务、Telegram
+  explain [--json]           只读解释当前用量、统计口径与执行判定
   check                      立即检查一次（与每分钟的定时检查相同）
   config                     配置向导
   config show                显示当前配置
@@ -3099,7 +3100,7 @@ main() {
         help|--help|-h) show_usage; return 0 ;;
         --dependencies) shift; dependency_host_cli "$@"; return $? ;;
         # 已知子命令（含旧参数别名）。未知命令在要求 root、创建安装目录之前就报错退出 2。
-        ''|version|--version|self-check|--self-check|--tc-self-check|logs|--logs|status|--config|--install|\
+        ''|version|--version|self-check|--self-check|--tc-self-check|logs|--logs|status|explain|--config|--install|\
         uninstall|--uninstall|--stop|--recover-tc|update|--update|check|config|pause|resume|enable|disable|\
         grace|telegram) ;;
         *) usage_error "$@"; return 2 ;;
@@ -3119,6 +3120,7 @@ main() {
             return $?
             ;;
         status) shift; run_installed_component "$MONITOR_SCRIPT" --status "$@"; return $? ;;
+        explain) shift; run_installed_component "$MONITOR_SCRIPT" --explain "$@"; return $? ;;
         --config) [ "$#" -eq 1 ] || { usage_error "$@"; return 2; }; run_installed_component "$MONITOR_SCRIPT" --config-show; return $? ;;
     esac
     ensure_work_dir

@@ -136,6 +136,7 @@ sudo ntc
 
   （无命令）                 打开菜单
   status [--json]            状态：用量、阈值、预测、执行状态、TC、定时任务、Telegram
+  explain [--json]           解释流量统计口径、触发阈值和当前执行状态
   check                      立即检查一次（与每分钟的定时检查相同）
   config                     配置向导
   config show                显示当前配置
@@ -158,7 +159,7 @@ sudo ntc
 
 - 参数不对（未知命令、缺值、越界、多余参数）时打印用法到标准错误，退出码 `2`；未配置时 `check`、`config show` 等以退出码 `1` 说明原因。
 - 非交互命令不读标准输入、不等待确认，适合脚本和定时任务。
-- `status`、`self-check`、`logs`、`version` 只读：不创建目录、不修正权限、不写日志。
+- `status`、`explain`、`self-check`、`logs`、`version` 为只读入口，保留现有目录、权限和日志。
 - `--stop`：停止监控和通知（先解除 NTC 的限速、取消 NTC 安排的计划关机，最后删定时任务），配置和状态文件保留；无法确认归属的计划关机不会取消，只会提示。
 - `--recover-tc --manual`：显式调用共享恢复入口，它可能删除当前 root qdisc，通常应先在菜单 `9` 阅读提示并确认。
 
@@ -167,11 +168,13 @@ sudo ntc
 ```bash
 sudo ntc status
 sudo ntc status --json
+sudo ntc explain
+sudo ntc explain --json
 ```
 
 `--json` 输出带类型的字段（数字是数字、布尔是布尔），便于脚本读取。全部字段：`version`、`generated_epoch`、`configured`、`config_error`、`disabled`、`status{level,label,detail,state}`、`interface`、`mode`、`period{type,start_day,start_month,start,end,days_left}`、`unit`、`usage`、`usage_source`、`limit`、`tolerance`、`threshold`、`percent`、`forecast{days_elapsed,avg_per_day,projected,reached,reach_epoch}`、`action{type,speed_kbit,boot_grace_minutes}`、`enforcement{mode,until_epoch,reason}`、`health{state,text}`、`cron{readable,monitor,telegram}`、`telegram{state,daily_report_time,warn_percents}`、`tc{root_qdisc,ntc_limit_active,dog_classes}`、`tc_auto_recovery`、`vnstat{daemon,max_bandwidth_mbit}`、`dog_installed`、`partial_history`。
 
-状态页的用量取 10 分钟内同一周期的状态文件；没有时只读调用一次 vnStat，不会触发限速。
+状态页优先读取 10 分钟内同一周期的用量快照，缺少快照时只读查询 vnStat。`ntc explain` 说明计量字段、本地账期、触发阈值和执行原因。`ntc explain --json` 使用与 `ntc status --json` 相同的快照和字段，即使有缓存也会核验 vnStat 是否可用。未配置、配置有误或 vnStat 不可用时，原因写入标准错误，退出码为 `1`。
 
 ### 依赖管理
 

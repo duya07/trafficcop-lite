@@ -2604,8 +2604,12 @@ validate_config() {
 
 # 读取配置
 read_config() {
+    local LOG_FILE="${LOG_FILE:-/dev/null}"
+    [ "${1:-}" != --read-only ] || LOG_FILE=/dev/null
     if [ -f "$CONFIG_FILE" ]; then
-        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+        if [ "${1:-}" != --read-only ]; then
+            chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+        fi
         unset TRAFFIC_MODE TRAFFIC_PERIOD TRAFFIC_LIMIT TRAFFIC_TOLERANCE TRAFFIC_UNIT
         unset PERIOD_START_DAY PERIOD_START_MONTH LIMIT_SPEED MAIN_INTERFACE LIMIT_MODE
         unset ALLOW_PARTIAL_HISTORY TC_BOOT_GRACE_MINUTES VNSTAT_MAX_BANDWIDTH
@@ -6449,10 +6453,10 @@ status_collect() {
     ST_CONFIG_ERROR=""
     if [ -f "$CONFIG_FILE" ]; then
         ST_CONFIGURED=true
-        if read_config >/dev/null 2>&1; then
+        if read_config --read-only >/dev/null 2>&1; then
             ST_VALID=true
         else
-            ST_CONFIG_ERROR=$(read_config 2>&1 | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} //' |
+            ST_CONFIG_ERROR=$(read_config --read-only 2>&1 | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} //' |
                 awk 'NF { printf "%s%s", sep, $0; sep = "；" }')
             [ -n "$ST_CONFIG_ERROR" ] || ST_CONFIG_ERROR="无法读取配置文件"
         fi
@@ -6746,6 +6750,109 @@ status_print_json() {
         }'
 }
 
+explain_print_human() {
+    local fields unit start_time next_date end_time state_text reason_text action_text
+    if ! $ST_CONFIGURED; then
+        printf '尚未配置流量监控：运行 sudo ntc config 开始。\n'
+        return 0
+    fi
+    if ! $ST_VALID; then
+        printf '配置有误：%s\n' "$ST_CONFIG_ERROR"
+        return 0
+    fi
+    case "$TRAFFIC_MODE" in
+        in) fields=rx ;;
+        out) fields=tx ;;
+        total) fields='rx + tx' ;;
+        max) fields='max(本周期累计 rx, 本周期累计 tx)' ;;
+    esac
+    unit=$(ntc_unit_label "$TRAFFIC_UNIT")
+    start_time=$(date -d "$ST_PERIOD_START 00:00:00" '+%F %T %Z %:z') || return 1
+    next_date=$(date -d "$ST_PERIOD_END next day" +%F) || return 1
+    end_time=$(date -d "$next_date 00:00:00" '+%F %T %Z %:z') || return 1
+    printf '网卡：%s\n统计方向：%s；vnStat 字段：%s\n' "$MAIN_INTERFACE" "$(ntc_mode_label "$TRAFFIC_MODE")" "$fields"
+    printf '本周期：%s 至 %s（终点不含）\n' "$start_time" "$end_time"
+    printf '已用量：%s %s\n' "${ST_USAGE:-暂时无法读取}" "$unit"
+    printf '触发阈值：%s %s = 限额 %s − 容差 %s\n' "$ST_THRESHOLD" "$unit" "$TRAFFIC_LIMIT" "$TRAFFIC_TOLERANCE"
+    printf '容差用于提前触发；用量达到或超过阈值时执行超额动作。\n'
+    if [ -n "$ST_USAGE" ]; then
+        if compare_decimal "$ST_USAGE" "$ST_THRESHOLD" ge; then
+            printf '阈值判定：当前用量已达到触发阈值。\n'
+        else
+            printf '阈值判定：当前用量尚未达到触发阈值。\n'
+        fi
+    fi
+    reason_text=$(enforcement_reason_label "$ST_ENF_REASON")
+    if [ "${DISABLED:-false}" = true ]; then
+        state_text='已停用'
+        reason_text='配置已停用流量监控'
+    elif [ "$ST_ENF_MODE" = paused ]; then
+        state_text='已暂停限制，只统计不限速'
+    elif [ "$ST_ENF_MODE" = grace ] && [[ "$ST_ENF_UNTIL" =~ ^[0-9]{1,12}$ ]]; then
+        if [ "$ST_ENF_UNTIL" -gt "$ST_NOW" ]; then
+            state_text="宽限中，至 $(date -d "@$ST_ENF_UNTIL" '+%F %T %Z %:z')"
+        else
+            state_text='宽限已结束'
+        fi
+    else
+        state_text="$ST_WORD"
+        reason_text=${ST_DETAIL:-根据配置与当前用量判断}
+    fi
+    printf '当前执行状态：%s\n原因：%s\n' "$state_text" "$reason_text"
+    printf '最近执行记录：%s\n' "$(usage_status_label "$ST_STATE_STATUS")"
+    if [ "$LIMIT_MODE" = tc ]; then
+        action_text="整机限速 ${LIMIT_SPEED} kbit/s；开机宽限 ${TC_BOOT_GRACE_MINUTES} 分钟"
+        case "$ST_TC_ACTIVE" in
+            yes) printf '当前 TC 限速：已生效。\n' ;;
+            no) printf '当前 TC 限速：未生效。\n' ;;
+            *) printf '当前 TC 限速：无法确认。\n' ;;
+        esac
+    else
+        action_text='整机关机'
+    fi
+    if [ "${DISABLED:-false}" = true ]; then
+        printf 'machine-limit：已停用；配置的超额动作：%s\n' "$action_text"
+    else
+        printf 'machine-limit：已启用；配置的超额动作：%s\n' "$action_text"
+    fi
+}
+
+monitor_explain() {
+    local json=false unavailable='' probe_error
+    local LOG_FILE=/dev/null
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--json) json=true ;;
+        *) printf '用法：trafficcop-lite-monitor.sh --explain [--json]\n' >&2; return 2 ;;
+    esac
+    status_collect
+    if ! $ST_CONFIGURED; then
+        unavailable='尚未配置流量监控'
+    elif ! $ST_VALID; then
+        unavailable="配置有误：$ST_CONFIG_ERROR"
+    elif [ "$ST_VNSTAT" != running ]; then
+        unavailable='vnStat 未安装或守护进程未运行，无法可靠读取本周期流量'
+    elif [ "$ST_USAGE_SOURCE" != live ]; then
+        # 输出仍使用同一状态快照；有缓存时另外只读验证vnStat，故障不伪装成功。
+        if ! probe_error=$(get_traffic_usage 2>&1 > /dev/null); then
+            probe_error=${probe_error##*$'\n'}
+            unavailable="vnStat 不可用：${probe_error:-本周期流量数据无法验证}"
+        elif [ -z "$ST_USAGE" ]; then
+            unavailable='vnStat 本周期用量快照不可用，请稍后重试'
+        fi
+    fi
+    if $json; then
+        status_print_json || return 1
+    else
+        explain_print_human || return 1
+    fi
+    if [ -n "$unavailable" ]; then
+        printf '%s\n' "$unavailable" >&2
+        return 1
+    fi
+    return 0
+}
+
 monitor_status() {
     local json=false
     case "$#:${1:-}" in
@@ -6798,6 +6905,7 @@ show_monitor_usage() {
   --config-show             显示当前配置
   --config-set 参数…        不提问地修改配置（--config-set --help 查看参数）
   --status [--json]         状态详情（只读）
+  --explain [--json]        解释当前流量判定（只读）
   --check                   立即检查一次（与每分钟的定时任务相同）
   --run                     定时任务入口（每分钟一次；日志只记事件）
   --self-check [网卡]       只读检查 TC 规则
@@ -6821,6 +6929,11 @@ main() {
             ;;
         --tc-clear-owned)
             clear_owned_tc_rules "${2:-手动清理}"
+            return $?
+            ;;
+        --explain)
+            shift
+            monitor_explain "$@"
             return $?
             ;;
         --status)
@@ -6923,7 +7036,7 @@ main() {
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     case "${1:-}" in
         # 只读命令不创建工作目录、不改权限。
-        --self-check|--tc-self-check|--status|--config-show|-h|--help) ;;
+        --self-check|--tc-self-check|--status|--explain|--config-show|-h|--help) ;;
         *)
             umask 077
             mkdir -p "$WORK_DIR"

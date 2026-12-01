@@ -5,7 +5,7 @@ set -uo pipefail
 unset COLUMNS
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-# shellcheck source=tests/cron-lock-test-support.sh
+# shellcheck source=tests/cron-lock-test-support.sh disable=SC1091
 source "$ROOT_DIR/tests/cron-lock-test-support.sh"
 DEFAULT_CRONTAB_LOCK_BEFORE=$(snapshot_default_crontab_lock) || exit 1
 MONITOR_SCRIPT="$ROOT_DIR/trafficcop-lite-monitor.sh"
@@ -7629,9 +7629,9 @@ run_test 'machine-limit status shows disabled instead of a stale cron error (2.0
 run_test 'machine-limit failure messages match what actually happened (2.0)' test_ml_failure_messages_match_what_happened
 # ── end 2.0 machine-limit ──
 
-# shellcheck source=tests/ntc21-regression.sh
+# shellcheck source=tests/ntc21-regression.sh disable=SC1091
 source "$ROOT_DIR/tests/ntc21-regression.sh"
-# shellcheck source=tests/ntc21-shutdown-regression.sh
+# shellcheck source=tests/ntc21-shutdown-regression.sh disable=SC1091
 source "$ROOT_DIR/tests/ntc21-shutdown-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-telegram-regression.sh"
@@ -7647,6 +7647,8 @@ source "$ROOT_DIR/tests/ntc21-ui-regression.sh"
 source "$ROOT_DIR/tests/ntc21-features-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-crontab-regression.sh"
+# shellcheck source=tests/ntc21-explain-regression.sh disable=SC1091
+source "$ROOT_DIR/tests/ntc21-explain-regression.sh"
 
 test_default_crontab_lock_unchanged() {
     local after

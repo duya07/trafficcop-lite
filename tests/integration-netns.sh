@@ -49,6 +49,7 @@ readonly DOG_MANIFEST_FILE="$DOG_TEST_CONFIG_DIR/tc-interop.json"
 readonly NTC_WORK_DIR="$TEST_DIR/ntc"
 readonly SHARED_TC_LOCK="$TEST_DIR/traffic-tools-tc.lock"
 readonly STUB_DIR="$TEST_DIR/stub"
+export TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$TEST_DIR/traffic-tools-crontab.lock"
 
 cleanup() {
     rm -rf "$TEST_DIR"

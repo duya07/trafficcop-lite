@@ -23,6 +23,7 @@ ntc21_lifecycle_worker() {
     export TMPDIR="$work/tmp"
     export TRAFFICCOP_LIFECYCLE_LOCK_FILE="$work/lifecycle.lock"
     export TRAFFICCOP_ROOT_CRONTAB_LOCK_FILE="$work/cron.lock"
+    export TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$work/shared-crontab.lock"
     export TRAFFIC_TOOLS_TC_RECOVERY_RUNNER="$work/recovery.sh"
     export TRAFFIC_TOOLS_TC_RECOVERY_UNIT_FILE="$work/recovery.service"
     export SYSTEMD_SHUTDOWN_SCHEDULED_FILE="$work/no-scheduled-shutdown"

@@ -7,7 +7,11 @@ if [ "$(id -u)" -ne 0 ]; then
     printf 'SKIP dependency regression: root is required for ledger ownership checks.\n'
     exit 0
 fi
+# shellcheck source=tests/cron-lock-test-support.sh
+source "$ROOT_DIR/tests/cron-lock-test-support.sh"
+DEFAULT_CRONTAB_LOCK_BEFORE=$(snapshot_default_crontab_lock)
 TEST_ROOT=$(mktemp -d "$ROOT_DIR/tests/.dependency-test.XXXXXX")
+export TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$TEST_ROOT/shared-crontab.lock"
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 BIN="$TEST_ROOT/bin"
 mkdir -p "$BIN"
@@ -420,4 +424,6 @@ COLUMNS=30 TERM=dumb NO_COLOR='' bash -c '
 grep -Fq '0. 返回' "$TEST_ROOT/telegram-menu" || fail 'Telegram menu numbering changed'
 ! grep -q "$(printf '\033')" "$TEST_ROOT/machine-menu" || fail 'machine NO_COLOR emitted ANSI'
 printf 'ok - untrusted ledger, narrow NO_COLOR menu and EOF\n'
+[ "$(snapshot_default_crontab_lock)" = "$DEFAULT_CRONTAB_LOCK_BEFORE" ] || fail 'default shared crontab lock changed'
+printf 'ok - default shared crontab lock unchanged\n'
 printf 'All dependency regression tests passed.\n'

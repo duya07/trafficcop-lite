@@ -122,6 +122,14 @@ test_ntc21_netns_loader_uses_source_guards() {
         _ "$MONITOR_SCRIPT" "$ROOT_DIR/trafficcop-lite-machine-limit.sh"
 }
 
+test_ntc21_netns_cron_lock_is_private() {
+    local integration="$ROOT_DIR/tests/integration-netns.sh"
+    # Match the exported fixture path which both Dog and NTC inherit in P7.
+    # shellcheck disable=SC2016
+    grep -Fxq 'export TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$TEST_DIR/traffic-tools-crontab.lock"' "$integration"
+}
+
+run_test 'netns uses a private shared crontab lock (2.1)' test_ntc21_netns_cron_lock_is_private
 run_test 'netns source loaders use guarded current scripts without stale truncation markers (2.1)' test_ntc21_netns_loader_uses_source_guards
 run_test 'Telegram cron status ignores paths used only as data (2.1)' test_ntc21_telegram_cron_status_ignores_data_paths
 run_test 'cron cleanup preserves jobs that reference NTC only as data (2.1 main)' test_ntc21_main_cron_preserves_external_jobs

@@ -5,6 +5,9 @@ set -uo pipefail
 unset COLUMNS
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=tests/cron-lock-test-support.sh
+source "$ROOT_DIR/tests/cron-lock-test-support.sh"
+DEFAULT_CRONTAB_LOCK_BEFORE=$(snapshot_default_crontab_lock) || exit 1
 MONITOR_SCRIPT="$ROOT_DIR/trafficcop-lite-monitor.sh"
 TELEGRAM_SCRIPT="$ROOT_DIR/trafficcop-lite-telegram.sh"
 TEST_ROOT=$(mktemp -d)
@@ -7644,6 +7647,16 @@ source "$ROOT_DIR/tests/ntc21-ui-regression.sh"
 source "$ROOT_DIR/tests/ntc21-features-regression.sh"
 # shellcheck disable=SC1091
 source "$ROOT_DIR/tests/ntc21-crontab-regression.sh"
+
+test_default_crontab_lock_unchanged() {
+    local after
+    after=$(snapshot_default_crontab_lock) || return 1
+    if [ "$after" != "$DEFAULT_CRONTAB_LOCK_BEFORE" ]; then
+        printf 'default shared crontab lock changed\n' >&2
+        return 1
+    fi
+}
+run_test 'main regression leaves the default shared crontab lock unchanged' test_default_crontab_lock_unchanged
 
 printf '\n%d passed, %d failed, %d skipped\n' "$PASSED" "$FAILED" "$SKIPPED"
 [ "$FAILED" -eq 0 ]

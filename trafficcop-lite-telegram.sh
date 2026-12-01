@@ -30,7 +30,7 @@ MONITOR_HEALTH_FILE="$WORK_DIR/monitor_health"
 MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
 MONITOR_ALERT_INTERVAL="${MONITOR_ALERT_INTERVAL:-21600}"   # 同一异常最多每 6 小时提醒一次
 MONITOR_STALE_SECONDS="${MONITOR_STALE_SECONDS:-600}"       # 健康状态超过 10 分钟未更新视为监控未运行
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 # >>> ntc-common:ui >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/ui.sh 生成，请改源文件后运行该脚本，勿直接修改。

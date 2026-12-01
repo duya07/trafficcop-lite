@@ -4,7 +4,7 @@
 # NTC「限制执行」组件：启用/停用流量监控、宽限、暂停与恢复限制、开机宽限。
 # 上一行的组件版本号供 1.x 更新器判断升降级（只增不减，必须是全文件第一处版本号）；
 # SCRIPT_VERSION 只用于显示。
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 WORK_DIR="/etc/trafficcop-lite"
 CONFIG_FILE="$WORK_DIR/traffic_monitor_config.txt"

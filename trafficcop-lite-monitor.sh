@@ -51,7 +51,7 @@ LOG_SIGNATURE_FILE="$WORK_DIR/monitor_log_signature"
 TG_CONFIG_FILE="$WORK_DIR/tg_notifier_config.txt"
 TC_RECOVERY_UNIT_FILE="${TRAFFIC_TOOLS_TC_RECOVERY_UNIT_FILE:-/etc/systemd/system/traffic-tools-tc-recovery.service}"
 LOG_MAX_LINES="${LOG_MAX_LINES:-5000}"
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 DEPENDENCY_STATE_DIR="${DEPENDENCY_STATE_DIR:-/var/lib/trafficcop-lite/dependencies}"
 
 # >>> ntc-common:ui >>>

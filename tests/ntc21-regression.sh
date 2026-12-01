@@ -108,7 +108,9 @@ test_ntc21_telegram_cron_status_ignores_data_paths() {
         telegram_cron_entry
         printf '\n0 1 * * * tar -cf /synthetic/archive.tar %s\n' "$SCRIPT_PATH"
     } > "$work/crontab"
-    crontab() { command cat "$work/crontab"; }
+    crontab() {
+        command cat "$work/crontab"
+    }
     local state
     state=$(telegram_cron_state)
     if [ "$state" != ok ]; then printf 'unexpected cron state: %s\n' "$state" >&2; return 1; fi

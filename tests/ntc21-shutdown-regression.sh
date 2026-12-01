@@ -31,7 +31,9 @@ ntc21_shutdown_identity_case() {
         printf '%s\n' cancelled >> "$work/cancellations"
         rm -f "$SYSTEMD_SHUTDOWN_SCHEDULED_FILE"
     }
-    pgrep() { return 1; }
+    pgrep() {
+        return 1
+    }
     for message_source in busctl scheduled; do
         for suffix in '-FOREIGN' ''; do
             printf '%s\n' BOOT_ID=boot-test PERIOD_START=2026-07-01 "TASK_TOKEN=$task_token" > "$SHUTDOWN_STATE_FILE"

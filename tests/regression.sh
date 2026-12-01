@@ -3372,7 +3372,10 @@ test_restore_failure_restores_previous_config() {
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" restore_machine_limit || return 1
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" acquire_monitor_cleanup_lock || return 1
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" release_monitor_cleanup_lock || return 1
-    enable_machine_limit() { printf '%s\n' called >> "$work/enable-calls"; return 1; }
+    enable_machine_limit() {
+        printf '%s\n' called >> "$work/enable-calls"
+        return 1
+    }
 
     if restore_machine_limit >/dev/null; then
         return 1

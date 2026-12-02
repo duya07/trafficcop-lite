@@ -5527,9 +5527,9 @@ tg20_notify_env() {
 test_tg20_cli_arguments() {
     local work rc mode started elapsed
     work=$(mktemp -d "$TEST_ROOT/tg20-cli.XXXXXX") || return 1
-    grep -Fqx 'SCRIPT_VERSION="2.1.0"' "$TELEGRAM_SCRIPT" || return 1
+    grep -Fqx 'SCRIPT_VERSION="2.2.0"' "$TELEGRAM_SCRIPT" || return 1
     # 顶层变量不随 load_function 加载；用法里要显示版本号（set -u 下缺了它整段用法都打不出来）。
-    SCRIPT_VERSION=2.1.0
+    SCRIPT_VERSION=2.2.0
     tg20_load main telegram_usage || return 1
     debug_log() { :; }
     log_cron() { :; }
@@ -5560,7 +5560,7 @@ test_tg20_cli_arguments() {
 
     main --help > "$work/out" || return 1
     grep -Fq -- '--test' "$work/out" || return 1
-    grep -Fq 'v2.1.0' "$work/out" || return 1
+    grep -Fq 'v2.2.0' "$work/out" || return 1
     main -h > /dev/null || return 1
 
     # 未配置：说明原因、退出 1；标准输入一直不关闭也立刻返回（说明没有读输入、没有等确认）。
@@ -6695,10 +6695,10 @@ test_dashboard_telegram_line_shows_warn_levels() {
 }
 
 # 旧更新器取每个文件第一处版本号并逐组件拦截降级。原样复用 1.2.1（d2a406c）的三个函数，
-# 检查 1.2.0、1.2.1、2.0.0 均可升级至 2.1.0。machine-limit 仍按组件版本 2.13 比较，
+# 检查 1.2.0、1.2.1、2.0.0、2.1.0 均可升级至 2.2.0。machine-limit 仍按组件版本 2.13 比较，
 # 已装组件版本更高时仍会被拦住。
 # shellcheck disable=SC2034,SC2209,SC2317,SC2329
-test_old_updater_accepts_2_1_components() {
+test_old_updater_accepts_2_2_components() {
     local work name version installed_version
     work=$(mktemp -d "$TEST_ROOT/old-updater.XXXXXX") || return 1
     WORK_DIR="$work"
@@ -6750,11 +6750,11 @@ test_old_updater_accepts_2_1_components() {
 
     for name in trafficcop-lite.sh trafficcop-lite-monitor.sh trafficcop-lite-telegram.sh; do
         version=$(script_version_from_file "$ROOT_DIR/$name")
-        if [ "$version" != 2.1.0 ]; then
+        if [ "$version" != 2.2.0 ]; then
             printf '%s 的第一处版本号是 %s\n' "$name" "$version" >&2
             return 1
         fi
-        for installed_version in 1.2.0 1.2.1 2.0.0; do
+        for installed_version in 1.2.0 1.2.1 2.0.0 2.1.0; do
             printf '#!/bin/bash\nSCRIPT_VERSION="%s"\n' "$installed_version" > "$work/$name"
             validate_update_candidate "$name" "$ROOT_DIR/$name" > /dev/null || return 1
         done
@@ -6770,9 +6770,9 @@ test_old_updater_accepts_2_1_components() {
     if validate_update_candidate "$name" "$ROOT_DIR/$name" > /dev/null; then
         return 1
     fi
-    # machine-limit 界面显示 SCRIPT_VERSION（2.1.0）。
+    # machine-limit 界面显示 SCRIPT_VERSION（2.2.0）。
     load_function "$ROOT_DIR/trafficcop-lite.sh" component_display_version || return 1
-    [ "$(component_display_version "$ROOT_DIR/$name")" = 2.1.0 ]
+    [ "$(component_display_version "$ROOT_DIR/$name")" = 2.2.0 ]
 }
 
 # 与已部署的 Dog 2.1 的共享约定（Dog 按这些读取或调用 NTC，任何一项变了 Dog 都会误判）：安装路径与四个文件名、
@@ -6804,7 +6804,7 @@ test_dog_shared_contract_is_unchanged() {
 
 run_test 'Telegram and status pages read warning levels the same way (2.0)' test_tg_warn_percents_rules_match_telegram
 run_test 'dashboard Telegram line shows report time and warning levels (2.0)' test_dashboard_telegram_line_shows_warn_levels
-run_test 'legacy updater accepts the 2.1 components and rejects a downgrade' test_old_updater_accepts_2_1_components
+run_test 'legacy updater accepts the 2.2 components and rejects a downgrade' test_old_updater_accepts_2_2_components
 run_test 'shared contract with the deployed Dog 2.1 is unchanged (2.0)' test_dog_shared_contract_is_unchanged
 # ── end 2.0 compat ──
 
@@ -6856,7 +6856,7 @@ test_ml_version_header_stays_first() {
     [ "$(script_version_from_file "$ML_SCRIPT")" = 2.13 ] || return 1
     [ "$(sed -n 3p "$ML_SCRIPT")" = '# TrafficCop 机器限速管理脚本 v2.13' ] || return 1
     ! head -n 2 "$ML_SCRIPT" | grep -Eq '^SCRIPT_VERSION=|^# .* v[0-9]' || return 1
-    [ "$(component_display_version "$ML_SCRIPT")" = 2.1.0 ]
+    [ "$(component_display_version "$ML_SCRIPT")" = 2.2.0 ]
 }
 
 # 命令行：未知参数、缺值、越界、多余参数 → 用法写到 stderr、退出码 2，且不碰任何文件；--help 退出 0 且不要求 root。

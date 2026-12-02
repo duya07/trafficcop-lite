@@ -313,3 +313,67 @@ test_ntc22_migration_to_existing_recipient_does_not_duplicate() {
     done
 }
 run_test 'NTC group migration to an existing recipient does not duplicate delivery (2.2)' test_ntc22_migration_to_existing_recipient_does_not_duplicate
+
+test_ntc22_update_takes_tg_lock_before_first_activation() {
+    local work updater_pid status=0 backup
+    local -a backups=()
+    work=$(mktemp -d "$TEST_ROOT/ntc22-first-activation.XXXXXX") || return 1
+    ntc21_lifecycle_prepare "$work" || return 1
+    [ ! -e "$work/install/telegram-recipients" ] || return 1
+    ntc21_lifecycle_spawn "$work" old update > "$work/update-output" 2>&1 &
+    updater_pid=$!
+    if ! ntc21_lifecycle_wait "$work/old-paused"; then
+        : > "$work/release-old"
+        wait "$updater_pid" || true
+        return 1
+    fi
+    # 真实更新在候选全部验证后暂停；首次激活也必须被同一把真实 TG 锁挡住。
+    if command flock -n "$work/install/tg_notifier.lock" true; then
+        printf 'update did not hold the Telegram lock before first activation\n' >&2
+        status=1
+    fi
+    : > "$work/release-old"
+    wait "$updater_pid" || status=1
+    [ ! -e "$work/install/telegram-recipients" ] || status=1
+    backups=("$work/install"/backups/scripts-*)
+    backup="${backups[0]}/telegram-delivery-state"
+    # 没有接收者目录时 helper 早退，不制造不完整快照；更新仍须完整成功。
+    [ ! -e "$backup" ] || status=1
+    grep -Fxq 'SCRIPT_VERSION="2.1.0"' "$work/install/trafficcop-lite.sh" || status=1
+    command flock -n "$work/install/tg_notifier.lock" true || status=1
+    return "$status"
+}
+
+test_ntc22_update_tg_lock_failure_is_nonmutating_without_recipients() {
+    local work before
+    work=$(mktemp -d "$TEST_ROOT/ntc22-first-lock-fail.XXXXXX") || return 1
+    ntc21_lifecycle_prepare "$work" || return 1
+    before=$(sha256sum "$work/install"/trafficcop-lite*.sh) || return 1
+    if ntc21_lifecycle_spawn "$work" new telegram-lock-fail > "$work/output" 2>&1; then return 1; fi
+    [ -f "$work/telegram-lock-failed" ] && [ ! -e "$work/download-new" ] || return 1
+    [ "$(sha256sum "$work/install"/trafficcop-lite*.sh)" = "$before" ] || return 1
+    [ ! -e "$work/install/backups" ] && [ ! -e "$work/install/telegram-recipients" ] || return 1
+    command flock -n "$work/install/tg_notifier.lock" true || return 1
+    command flock -n "$work/lifecycle.lock" true
+}
+
+test_ntc22_update_absent_delivery_state_and_cold_install() {
+    local work before
+    work=$(mktemp -d "$TEST_ROOT/ntc22-no-delivery.XXXXXX") || return 1
+    ntc21_lifecycle_prepare "$work" || return 1
+    WORK_DIR="$work/install"
+    load_function "$ROOT_DIR/trafficcop-lite.sh" backup_telegram_delivery_state || return 1
+    printf 'synthetic legacy marker\n' > "$WORK_DIR/last_daily_report"
+    before=$(sha256sum "$WORK_DIR/last_daily_report") || return 1
+    backup_telegram_delivery_state "$work/not-created-backup" || return 1
+    [ ! -e "$work/not-created-backup" ] || return 1
+    [ "$(sha256sum "$WORK_DIR/last_daily_report")" = "$before" ] || return 1
+    # 冷安装原本在 locked 函数内建目录；前移 TG 锁后仍必须支持不存在的 WORK_DIR。
+    mv "$work/install" "$work/original-install" || return 1
+    ntc21_lifecycle_spawn "$work" new update > "$work/output" 2>&1 || return 1
+    grep -Fxq 'SCRIPT_VERSION="2.2.0"' "$work/install/trafficcop-lite.sh" || return 1
+    [ -f "$work/install/tg_notifier.lock" ]
+}
+run_test 'NTC update holds the Telegram lock before first recipient activation (2.2)' test_ntc22_update_takes_tg_lock_before_first_activation
+run_test 'NTC Telegram lock failure aborts update before downloads without recipients (2.2)' test_ntc22_update_tg_lock_failure_is_nonmutating_without_recipients
+run_test 'NTC delivery backup skips absent state and update keeps cold installs working (2.2)' test_ntc22_update_absent_delivery_state_and_cold_install

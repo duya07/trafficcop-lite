@@ -2071,13 +2071,21 @@ update_scripts() {
         ui_err "更新已中止：无法取得生命周期锁，未作任何修改。"
         return 1
     fi
-    if [ -d "$WORK_DIR/telegram-recipients" ]; then
-        if ! exec {telegram_state_lock_fd}>>"$WORK_DIR/tg_notifier.lock" || ! flock -w 15 "$telegram_state_lock_fd"; then
-            [ -z "$telegram_state_lock_fd" ] || exec {telegram_state_lock_fd}>&-
-            release_lifecycle_lock
-            ui_err "更新已中止：无法取得 Telegram 通知锁，未修改脚本或发送记录。"
-            return 1
-        fi
+    # 冷安装也须先有锁文件的父目录；不在持锁前 chmod 已有配置。
+    if ! (
+        umask 077
+        mkdir -p "$WORK_DIR"
+    ); then
+        release_lifecycle_lock
+        ui_err "更新已中止：无法创建工作目录，未修改脚本或发送记录。"
+        return 1
+    fi
+    # 首次激活会新建接收者目录，不能用目录是否存在决定是否互斥。
+    if ! exec {telegram_state_lock_fd}>>"$WORK_DIR/tg_notifier.lock" || ! flock -w 15 "$telegram_state_lock_fd"; then
+        [ -z "$telegram_state_lock_fd" ] || exec {telegram_state_lock_fd}>&-
+        release_lifecycle_lock
+        ui_err "更新已中止：无法取得 Telegram 通知锁，未修改脚本或发送记录。"
+        return 1
     fi
     # 在当前 shell 调用，保留 UPDATE_PREVIOUS_VERSION / UPDATE_NEW_VERSION 给菜单。
     update_scripts_locked "$@" || status=$?

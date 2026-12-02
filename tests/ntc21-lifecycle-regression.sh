@@ -72,6 +72,11 @@ ntc21_lifecycle_worker() {
                 return 1
             fi
         fi
+        if [ "$target" = "$WORK_DIR/tg_notifier.lock" ] && [ "${1:-}" != -u ] &&
+            [ "$action" = telegram-lock-fail ]; then
+            : > "$work/telegram-lock-failed"
+            return 1
+        fi
         command flock "$@"
     }
     crontab() {

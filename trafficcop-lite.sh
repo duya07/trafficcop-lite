@@ -1992,6 +1992,38 @@ install_from_entrypoint() {
     install_shortcut
 }
 
+# Telegram 发送记录与配置一同备份；更新持 TG 锁，避免回滚覆盖已发送的新标记。
+backup_telegram_delivery_state() {
+    local backup="$1/telegram-delivery-state" name
+    [ -d "$WORK_DIR/telegram-recipients" ] || return 0
+    [ ! -L "$WORK_DIR/telegram-recipients" ] || return 1
+    mkdir -m 700 "$backup" || return 1
+    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert; do
+        [ ! -L "$WORK_DIR/$name" ] || return 1
+        if [ -e "$WORK_DIR/$name" ]; then
+            cp -a "$WORK_DIR/$name" "$backup/$name" || return 1
+        else
+            : > "$backup/.absent-$name" || return 1
+        fi
+    done
+    printf '1\n' > "$backup/.complete" && chmod 600 "$backup/.complete"
+}
+
+restore_telegram_delivery_state() {
+    local backup="$1/telegram-delivery-state" name
+    [ -f "$backup/.complete" ] || return 0
+    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert; do
+        if [ -e "$backup/$name" ]; then
+            # name 来自固定白名单，绝对目标仅限已配置 WORK_DIR 的本项。
+            rm -rf -- "${WORK_DIR:?}/${name:?}" && cp -a "$backup/$name" "$WORK_DIR/$name" || return 1
+        elif [ -f "$backup/.absent-$name" ]; then
+            rm -rf -- "${WORK_DIR:?}/${name:?}" || return 1
+        else
+            return 1
+        fi
+    done
+}
+
 rollback_script_update() {
     local backup_dir="$1"
     shift
@@ -2008,6 +2040,7 @@ rollback_script_update() {
         fi
     done
 
+    restore_telegram_delivery_state "$backup_dir" || rollback_failed=true
     if $rollback_failed; then
         ntc_operation_log update-rollback failure
         return 1
@@ -2033,13 +2066,25 @@ release_lifecycle_lock() {
 }
 
 update_scripts() {
-    local lifecycle_lock_fd status=0
+    local lifecycle_lock_fd telegram_state_lock_fd='' status=0
     if ! acquire_lifecycle_lock; then
         ui_err "更新已中止：无法取得生命周期锁，未作任何修改。"
         return 1
     fi
+    if [ -d "$WORK_DIR/telegram-recipients" ]; then
+        if ! exec {telegram_state_lock_fd}>>"$WORK_DIR/tg_notifier.lock" || ! flock -w 15 "$telegram_state_lock_fd"; then
+            [ -z "$telegram_state_lock_fd" ] || exec {telegram_state_lock_fd}>&-
+            release_lifecycle_lock
+            ui_err "更新已中止：无法取得 Telegram 通知锁，未修改脚本或发送记录。"
+            return 1
+        fi
+    fi
     # 在当前 shell 调用，保留 UPDATE_PREVIOUS_VERSION / UPDATE_NEW_VERSION 给菜单。
     update_scripts_locked "$@" || status=$?
+    if [ -n "$telegram_state_lock_fd" ]; then
+        flock -u "$telegram_state_lock_fd" 2>/dev/null || true
+        exec {telegram_state_lock_fd}>&-
+    fi
     release_lifecycle_lock
     return "$status"
 }
@@ -2137,6 +2182,12 @@ update_scripts_locked() {
         return 1
     fi
 
+    if ! backup_telegram_delivery_state "$backup_dir"; then
+        ui_err "Telegram 发送记录备份失败，已取消更新。"
+        rm -f "${temp_files[@]}" 2>/dev/null || true
+        ntc_operation_log update failure
+        return 1
+    fi
     for script_name in "${scripts[@]}"; do
         if [ -f "$WORK_DIR/$script_name" ]; then
             if ! cp -a "$WORK_DIR/$script_name" "$backup_dir/"; then
@@ -3073,6 +3124,7 @@ TrafficCop Lite（NTC）v$SCRIPT_VERSION：按月/季/年统计整机流量，�
   enable | disable           启用 / 停用流量监控
   logs [events|telegram|operations]   查看日志
   telegram test|report       发送测试消息 / 立即发送一次日报
+  telegram recipients "ID1,ID2"  设置最多 10 个通知接收者
   update [--mirror]          更新 NTC（--mirror 走国内镜像）
   uninstall                  卸载 NTC
   self-check [网卡]          只读检查 TC 状态
@@ -3177,6 +3229,7 @@ main() {
             case "$#:${2:-}" in
                 2:test) run_installed_component "$TELEGRAM_SCRIPT" --test ;;
                 2:report) run_installed_component "$TELEGRAM_SCRIPT" --report ;;
+                3:recipients) run_installed_component "$TELEGRAM_SCRIPT" --recipients "$3" ;;
                 1:) ensure_runtime_ready || return 1; bash "$WORK_DIR/$TELEGRAM_SCRIPT" ;;
                 *) usage_error "$@"; return 2 ;;
             esac

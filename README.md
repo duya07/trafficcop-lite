@@ -154,6 +154,7 @@ sudo ntc
   enable | disable           启用 / 停用流量监控
   logs [events|telegram|operations]   查看日志
   telegram test|report       发送测试消息 / 立即发送一次日报
+  telegram recipients "ID1,ID2"  设置最多 10 个通知接收者
   update [--mirror]          更新 NTC（--mirror 走国内镜像）
   uninstall                  卸载 NTC
   self-check [网卡]          只读检查 TC 状态
@@ -309,6 +310,17 @@ TrafficCop Lite 会保留 vnStat 配置中的其他自定义项，并幂等设�
 判断系统里有没有计划关机时，先看 systemd-logind 写的 `/run/systemd/shutdown/scheduled`，再看 `shutdown --show`（systemd 250 起才有）或 `shutdown` 进程，所以在 Debian 11 这类较旧的 systemd 上也能认出计划关机。
 
 ## 5) Telegram 通知
+
+可设置最多 10 个接收者，使用逗号或空格分隔。数字 ID 可带负号，频道可写 `@频道名`；重复项按首次出现的顺序保留，任一项非法或超过上限时整组不保存。菜单和日志中的每个 ID 都会遮挡显示。
+
+```bash
+sudo ntc telegram recipients '12345,-10067890,@example_channel'
+sudo ntc telegram test
+```
+
+限速、解除、新周期、预警、健康异常和日报会分别发送给每个接收者。部分目标失败时，已成功的目标不会因下一轮重试重复收到同一事件；手动测试与立即日报仍发给整组。首次升级会把已有发送标记迁移给所有已配置目标；后来新增目标只从当前状态继续，不补发历史事件。Telegram 返回群组迁移 ID 时，只替换对应项并沿用该项记录。
+
+配置仍使用 `CONFIG_FORMAT=plain-v2`，`CHAT_IDS` 保存完整列表，`CHAT_ID` 保存首项以兼容旧版。1.2.0、1.2.1、2.0 和 2.1 的 reader 会忽略新键，降级后只向首项发送；**在旧版菜单保存配置会丢掉多接收者列表**，重新升级后需再次设置。多接收者标记保存在 `telegram-recipients/` 的摘要目录中（目录 700、文件 600）；删除目标时清理对应目录，首项状态投影回旧文件。更新会备份这些标记，失败时一并恢复；卸载随安装目录清理。网络超时或进程被强杀时，远端是否送达仍可能未知，不能保证外部消息恰好一次。
 
 菜单 `4`：设置机器人与机器名、每日报告时间与时区、阈值预警档位、发送测试消息、立即发送一次日报、停用/启用通知。设置完成后会询问是否发一条测试消息。
 

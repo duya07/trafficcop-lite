@@ -96,6 +96,19 @@ ntc21_lifecycle_worker() {
         printf '%s\n' "$*" >> "$work/tc-calls"
         return 1
     }
+    mv() {
+        local arg
+        if [ "$action" = telegram-rollback ] && [ ! -f "$work/telegram-fault" ]; then
+            for arg in "$@"; do
+                if [ "$arg" = "$WORK_DIR/trafficcop-lite-telegram.sh" ]; then
+                    printf 'changed during failed publish\n' > "$WORK_DIR/telegram-recipients/fixture/last_daily_report"
+                    : > "$work/telegram-fault"
+                    return 1
+                fi
+            done
+        fi
+        command mv "$@"
+    }
     rm() {
         local argument
         for argument in "$@"; do

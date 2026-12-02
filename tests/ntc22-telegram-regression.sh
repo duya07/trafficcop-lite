@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# T2 integration tests. Only external curl/date/crontab are replaced; no real notification or cron writes.
+# shellcheck disable=SC2034,SC2317,SC2329
+
+ntc22_tg_fixture() {
+    source "$ROOT_DIR/trafficcop-lite-telegram.sh"
+    WORK_DIR=$(mktemp -d "$TEST_ROOT/ntc22-tg.XXXXXX") || return 1
+    CONFIG_FILE="$WORK_DIR/config"
+    LAST_NOTIFICATION_FILE="$WORK_DIR/last_traffic_notification"
+    LAST_DAILY_REPORT_FILE="$WORK_DIR/last_daily_report"
+    MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
+    PERIOD_STATE_FILE="$WORK_DIR/period"
+    USAGE_STATE_FILE="$WORK_DIR/usage"
+    MONITOR_HEALTH_FILE="$WORK_DIR/health"
+    CRON_LOG="$WORK_DIR/cron.log"
+    TG_LOCK_FILE="$WORK_DIR/tg.lock"
+    BOT_TOKEN=123:synthetic-token CHAT_ID=42 CHAT_IDS='' MACHINE_NAME=fixture-node
+    DAILY_REPORT_TIME=08:00 REPORT_TIMEZONE=UTC WARN_PERCENTS=off TG_DISABLED=false
+    TG_ACTIVE_RECIPIENT='' TG_LOCK_HELD=false
+    NTC22_EPOCH=1795608000
+    cat > "$CONFIG_FILE" <<'CONFIG'
+CONFIG_FORMAT=plain-v2
+BOT_TOKEN=123:synthetic-token
+CHAT_ID=42
+CHAT_IDS=42,-10042
+MACHINE_NAME=fixture-node
+DAILY_REPORT_TIME=08:00
+REPORT_TIMEZONE=UTC
+WARN_PERCENTS=off
+TG_DISABLED=false
+CONFIG
+    chmod 600 "$CONFIG_FILE"
+    printf '2026-11-01\n' > "$PERIOD_STATE_FILE"
+    ntc22_tg_usage normal 100
+    printf 'HEALTH=ok\nREASON=\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    date() {
+        if [[ " $* " == *' -d '* ]]; then command date "$@"; return; fi
+        command date -u -d "@$NTC22_EPOCH" "$@"
+    }
+    crontab() {
+        [ "${1:-}" = -l ] || return 90
+        printf '# fixture only\n'
+    }
+    systemctl() {
+        return 91
+    }
+    shutdown() {
+        return 92
+    }
+    curl() {
+        local chat='' text='' arg
+        command cat >/dev/null
+        while [ "$#" -gt 0 ]; do
+            arg="$1"; shift
+            if [ "$arg" = --data-urlencode ]; then
+                case "$1" in chat_id=*) chat=${1#chat_id=} ;; text=*) text=${1#text=} ;; esac
+                shift
+            fi
+        done
+        jq -nc --arg chat "$chat" --arg text "$text" '{chat:$chat,text:$text}' >> "$WORK_DIR/requests"
+        if [ -f "$WORK_DIR/migrate" ] && [ "$chat" = -10042 ]; then
+            printf '%s\n400' '{"ok":false,"parameters":{"migrate_to_chat_id":-10099}}'
+        elif grep -Fxq -- "$chat" "$WORK_DIR/fail" 2>/dev/null; then
+            return 28
+        else
+            jq -nc --arg chat "$chat" --arg text "$text" '{chat:$chat,text:$text}' >> "$WORK_DIR/sent"
+            printf '%s\n200' '{"ok":true,"result":{}}'
+        fi
+    }
+}
+
+ntc22_tg_usage() {
+    printf 'STATUS=%s\nPERIOD_START=2026-11-01\nPERIOD_END=2026-11-30\nUSAGE=%s\nTRAFFIC_LIMIT=500\nLIMIT_THRESHOLD=499\nUNIT=GB\nUPDATED_EPOCH=%s\n' "$1" "$2" "$NTC22_EPOCH" > "$USAGE_STATE_FILE"
+}
+
+ntc22_tg_cron() {
+    local rc=0
+    main -cron >/dev/null || rc=$?
+    release_running_lock
+    return "$rc"
+}
+
+ntc22_tg_sent_count() {
+    if [ ! -s "$WORK_DIR/sent" ]; then printf 0; return; fi
+    jq -s --arg chat "$1" --arg text "$2" '[.[] | select(.chat == $chat and (.text | contains($text)))] | length' "$WORK_DIR/sent"
+}
+
+test_ntc22_recipients_config_validation() {
+    local before ids output
+    ntc22_tg_fixture || return 1
+    output=$(main --recipients '42, -10042 42 @fixture_chan') || return 1
+    read_config || return 1
+    [ "$CHAT_IDS" = '42,-10042,@fixture_chan' ] && [ "$CHAT_ID" = 42 ] || return 1
+    [[ "$output" != *'-10042'* && "$output" != *'@fixture_chan'* ]] || return 1
+    before=$(sha256sum "$CONFIG_FILE")
+    for ids in '' '42,wrong!' '42;touch /tmp/nope' '1,2,3,4,5,6,7,8,9,10,11'; do
+        if main --recipients "$ids" >/dev/null 2>&1; then return 1; fi
+        [ "$(sha256sum "$CONFIG_FILE")" = "$before" ] || return 1
+    done
+    main --recipients '1,2,3,4,5,6,7,8,9,10' >/dev/null || return 1
+    [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = '1,2,3,4,5,6,7,8,9,10' ] || return 1
+    : > "$WORK_DIR/sent"
+    main --test >/dev/null || return 1
+    [ "$(jq -s 'length' "$WORK_DIR/sent")" = 10 ]
+}
+
+test_ntc22_recipients_retry_is_independent() {
+    local event
+    ntc22_tg_fixture || return 1
+    # First run seeds all pre-existing receivers before any sends.
+    ntc22_tg_cron || return 1
+    : > "$WORK_DIR/sent"
+    printf '%s\n' -10042 > "$WORK_DIR/fail"
+    WARN_PERCENTS=80,90
+    sed -i 's/WARN_PERCENTS=off/WARN_PERCENTS=80,90/' "$CONFIG_FILE"
+    ntc22_tg_usage limited 499
+    printf 'HEALTH=error\nREASON=fixture-error\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    # Daily was sent by the initial round; make a new report day without changing the traffic period.
+    NTC22_EPOCH=$((NTC22_EPOCH + 86400))
+    ntc22_tg_usage limited 499
+    printf 'HEALTH=error\nREASON=fixture-error\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    ntc22_tg_cron || true
+    for event in 限速警告 '本期用量已达到 90%' 流量监控异常 每日流量报告; do
+        [ "$(ntc22_tg_sent_count 42 "$event")" -ge 1 ] || return 1
+        [ "$(ntc22_tg_sent_count -10042 "$event")" = 0 ] || return 1
+    done
+    cp "$WORK_DIR/sent" "$WORK_DIR/first-sent"
+    rm -f "$WORK_DIR/fail"
+    ntc22_tg_cron || return 1
+    for event in 限速警告 '本期用量已达到 90%' 流量监控异常; do
+        [ "$(ntc22_tg_sent_count 42 "$event")" = 1 ] || return 1
+        [ "$(ntc22_tg_sent_count -10042 "$event")" = 1 ] || return 1
+    done
+    [ "$(ntc22_tg_sent_count 42 每日流量报告)" = 1 ] || return 1
+    [ "$(ntc22_tg_sent_count -10042 每日流量报告)" = 1 ] || return 1
+    ntc22_tg_usage normal 100
+    printf 'HEALTH=ok\nREASON=\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    ntc22_tg_cron || return 1
+    [ "$(ntc22_tg_sent_count 42 限速解除)" = 1 ] && [ "$(ntc22_tg_sent_count -10042 限速解除)" = 1 ] || return 1
+    [ "$(ntc22_tg_sent_count 42 监控已恢复)" = 1 ] && [ "$(ntc22_tg_sent_count -10042 监控已恢复)" = 1 ]
+}
+
+test_ntc22_recipients_legacy_migration_and_addition() {
+    local root path
+    ntc22_tg_fixture || return 1
+    sed -i 's/WARN_PERCENTS=off/WARN_PERCENTS=80,90/' "$CONFIG_FILE"
+    ntc22_tg_usage limited 499
+    printf 'STATUS=限速\nCYCLE_EVENT=2026-11-01\nWARN_PERIOD=2026-11-01\nWARN_SENT=80,90\n' > "$LAST_NOTIFICATION_FILE"
+    printf '2026-11-25\n' > "$LAST_DAILY_REPORT_FILE"
+    ntc22_tg_cron || return 1
+    [ ! -s "$WORK_DIR/sent" ] || return 1
+    main --recipients '42,-10042,@fixture_chan' >/dev/null || return 1
+    ntc22_tg_cron || return 1
+    [ ! -s "$WORK_DIR/sent" ] || return 1
+    main --test >/dev/null || return 1
+    [ "$(ntc22_tg_sent_count @fixture_chan 测试消息)" = 1 ] || return 1
+    root="$WORK_DIR/telegram-recipients"
+    path="$root/$(printf '%s' -10042 | sha256sum | cut -d' ' -f1)"
+    [ -d "$path" ] && [ "$(stat -c %a "$path")" = 700 ] || return 1
+    [ "$(stat -c %a "$path/last_traffic_notification")" = 600 ] || return 1
+    main --recipients '42,@fixture_chan' >/dev/null || return 1
+    [ ! -e "$path" ] || return 1
+    main --recipients '@fixture_chan,42' >/dev/null || return 1
+    [ "$(ntc_kv "$CONFIG_FILE" CHAT_ID)" = @fixture_chan ] || return 1
+    [ "$(find "$root" -mindepth 1 -maxdepth 1 -type d | wc -l)" = 2 ]
+}
+
+test_ntc22_recipients_group_migration_is_local() {
+    ntc22_tg_fixture || return 1
+    ntc22_tg_cron || return 1
+    touch "$WORK_DIR/migrate"
+    main --test >/dev/null || return 1
+    [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = '42,-10099' ] || return 1
+    [ "$(ntc_kv "$CONFIG_FILE" CHAT_ID)" = 42 ] || return 1
+    [ "$(ntc22_tg_sent_count 42 测试消息)" = 1 ] || return 1
+    [ "$(ntc22_tg_sent_count -10099 测试消息)" = 1 ] || return 1
+    ntc22_tg_cron || return 1
+    [ "$(ntc22_tg_sent_count -10099 每日流量报告)" = 0 ]
+}
+
+test_ntc22_recipients_single_body_unchanged() {
+    local expected actual
+    ntc22_tg_fixture || return 1
+    sed -i '/^CHAT_IDS=/d' "$CONFIG_FILE"
+    main --test >/dev/null || return 1
+    expected=$'🔔 [fixture-node]测试消息\n收到这条消息，说明 NTC 的 Telegram 通知可以正常推送。\n每日报告：08:00（UTC）\n阈值预警：已关闭'
+    actual=$(jq -rs '.[0].text' "$WORK_DIR/sent")
+    [ "$actual" = "$expected" ] && [ "$(wc -l < "$WORK_DIR/sent")" = 1 ]
+}
+
+test_ntc22_recipients_update_backup_and_rollback() {
+    local work backup action before name
+    local -a backups=()
+    for action in update telegram-rollback; do
+        work=$(mktemp -d "$TEST_ROOT/ntc22-update-state.XXXXXX") || return 1
+        ntc21_lifecycle_prepare "$work" || return 1
+        mkdir -m 700 "$work/install/telegram-recipients" "$work/install/telegram-recipients/fixture" || return 1
+        printf '2026-11-25\n' > "$work/install/telegram-recipients/fixture/last_daily_report"
+        printf 'STATUS=正常\n' > "$work/install/last_traffic_notification"
+        printf '2026-11-25\n' > "$work/install/last_daily_report"
+        printf '1795608000\n' > "$work/install/last_monitor_alert"
+        chmod 600 "$work/install/telegram-recipients/fixture/last_daily_report" "$work/install"/last_*
+        before=$(sha256sum "$work/install/telegram-recipients/fixture/last_daily_report")
+        if [ "$action" = update ]; then
+            ntc21_lifecycle_spawn "$work" new "$action" > "$work/output" 2>&1 || return 1
+        else
+            if ntc21_lifecycle_spawn "$work" new "$action" > "$work/output" 2>&1; then return 1; fi
+            [ -f "$work/telegram-fault" ] || return 1
+        fi
+        [ "$(sha256sum "$work/install/telegram-recipients/fixture/last_daily_report")" = "$before" ] || return 1
+        backups=("$work/install"/backups/scripts-*)
+        backup="${backups[0]}/telegram-delivery-state"
+        [ -f "$backup/.complete" ] || return 1
+        for name in last_traffic_notification last_daily_report last_monitor_alert; do
+            cmp -s "$work/install/$name" "$backup/$name" || return 1
+        done
+        cmp -s "$work/install/telegram-recipients/fixture/last_daily_report" "$backup/telegram-recipients/fixture/last_daily_report" || return 1
+        [ "$(stat -c %a "$backup/telegram-recipients")" = 700 ] || return 1
+        [ "$(stat -c %a "$backup/telegram-recipients/fixture/last_daily_report")" = 600 ] || return 1
+    done
+}
+
+test_ntc22_recipient_seed_failure_is_not_published() {
+    ntc22_tg_fixture || return 1
+    sed -i 's/^CHAT_IDS=.*/CHAT_IDS=42/' "$CONFIG_FILE" || return 1
+    ntc22_tg_cron || return 1
+    local destination
+    destination=$(recipient_state_dir -10042) || return 1
+    mv() {
+        local last="${*: -1}"
+        if [[ "$last" == "$WORK_DIR"/telegram-recipients/*/last_traffic_notification ]] && [ ! -f "$WORK_DIR/seed-fault" ]; then
+            : > "$WORK_DIR/seed-fault"
+            return 1
+        fi
+        command mv "$@"
+    }
+    if main --recipients '42,-10042' > "$WORK_DIR/seed-out" 2>&1; then return 1; fi
+    [ -f "$WORK_DIR/seed-fault" ] && [ ! -e "$destination" ] || return 1
+    grep -Fxq CHAT_ID=42 "$CONFIG_FILE" || return 1
+    ! grep -Fq CHAT_IDS=42,-10042 "$CONFIG_FILE" || return 1
+    main --recipients '42,-10042' > "$WORK_DIR/seed-out" 2>&1 || return 1
+    [ -f "$destination/last_traffic_notification" ] || return 1
+    [ "$(stat -c %a "$destination")" = 700 ]
+}
+
+test_ntc22_recipients_logs_show_each_result() {
+    ntc22_tg_fixture || return 1
+    printf '%s\n' -10042 > "$WORK_DIR/fail"
+    if main --test >/dev/null 2>&1; then return 1; fi
+    grep -Fq "接收者 $(ntc_mask 42)：发送成功" "$CRON_LOG" || return 1
+    grep -Fq "接收者 $(ntc_mask -10042)：连接 Telegram 超时" "$CRON_LOG" || return 1
+    ! grep -Eq '接收者 (42|-10042)：|synthetic-token' "$CRON_LOG"
+}
+
+run_test 'NTC recipient logs distinguish each masked success and failure (2.2)' test_ntc22_recipients_logs_show_each_result
+run_test 'NTC recipient seed failures do not publish a partial baseline (2.2)' test_ntc22_recipient_seed_failure_is_not_published
+run_test 'NTC updates back up and roll back recipient delivery markers (2.2)' test_ntc22_recipients_update_backup_and_rollback
+run_test 'NTC Telegram recipient lists validate atomically and mask every destination (2.2)' test_ntc22_recipients_config_validation
+run_test 'NTC Telegram automatic notifications retry only failed destinations (2.2)' test_ntc22_recipients_retry_is_independent
+run_test 'NTC Telegram migrates old markers and seeds additions without replay (2.2)' test_ntc22_recipients_legacy_migration_and_addition
+run_test 'NTC Telegram group migration changes only its destination (2.2)' test_ntc22_recipients_group_migration_is_local
+run_test 'NTC Telegram single-recipient test message stays byte-identical (2.2)' test_ntc22_recipients_single_body_unchanged
+
+test_ntc22_migration_failure_keeps_existing_destination_state() {
+    ntc22_tg_fixture || return 1
+    main --recipients '42,-10042,-10099' >/dev/null || return 1
+    ntc22_tg_cron || return 1
+    local old_dir new_dir before
+    old_dir=$(recipient_state_dir -10042) || return 1
+    new_dir=$(recipient_state_dir -10099) || return 1
+    before=$(sha256sum "$new_dir/last_traffic_notification")
+    touch "$WORK_DIR/migrate"
+    mv() {
+        if [[ "${*: -1}" == "$CONFIG_FILE" && " $* " == *'.migrate.'* ]]; then
+            : > "$WORK_DIR/migration-write-fault"
+            return 1
+        fi
+        command mv "$@"
+    }
+    if main --test >/dev/null 2>&1; then return 1; fi
+    [ -f "$WORK_DIR/migration-write-fault" ] || return 1
+    if [ ! -d "$old_dir" ] || [ ! -d "$new_dir" ]; then
+        printf 'existing destination directory disappeared after migration rollback\n' >&2
+        return 1
+    fi
+    [ "$(sha256sum "$new_dir/last_traffic_notification")" = "$before" ] || return 1
+    grep -Fxq 'CHAT_IDS=42,-10042,-10099' "$CONFIG_FILE"
+}
+run_test 'NTC failed group migration leaves an existing destination intact (2.2)' test_ntc22_migration_failure_keeps_existing_destination_state
+
+test_ntc22_migration_to_existing_recipient_does_not_duplicate() {
+    local mode ids
+    for mode in manual automatic; do
+        for ids in '42,-10042,-10099' '42,-10099,-10042'; do
+            ntc22_tg_fixture || return 1
+            main --recipients "$ids" >/dev/null || return 1
+            ntc22_tg_cron || return 1
+            touch "$WORK_DIR/migrate"
+            : > "$WORK_DIR/sent"
+            if [ "$mode" = manual ]; then
+                main --test >/dev/null || return 1
+                [ "$(ntc22_tg_sent_count -10099 测试消息)" = 1 ] || return 1
+            else
+                ntc22_tg_usage limited 499
+                sed -i 's/WARN_PERCENTS=off/WARN_PERCENTS=80,90/' "$CONFIG_FILE"
+                ntc22_tg_cron || return 1
+                ntc22_tg_cron || return 1
+                [ "$(ntc22_tg_sent_count -10099 限速警告)" = 1 ] || return 1
+                [ "$(ntc22_tg_sent_count -10099 '本期用量已达到 90%')" = 1 ] || return 1
+            fi
+            [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = '42,-10099' ] || return 1
+        done
+    done
+}
+run_test 'NTC group migration to an existing recipient does not duplicate delivery (2.2)' test_ntc22_migration_to_existing_recipient_does_not_duplicate

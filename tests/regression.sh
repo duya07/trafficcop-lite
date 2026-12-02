@@ -60,6 +60,24 @@ load_function() {
         # shellcheck disable=SC2294
         eval "$function_body"
     fi
+    if [[ "$1" == *trafficcop-lite-telegram.sh ]]; then
+        case "$2" in
+            read_config) load_function "$1" normalize_chat_ids || return 1 ;;
+            prompt_bot_settings|telegram_menu_render)
+                load_function "$1" normalize_chat_ids || return 1
+                load_function "$1" chat_ids_label || return 1
+                ;;
+            write_config|telegram_send_message|check_and_notify|check_monitor_health|run_cron_daily_report)
+                for helper in normalize_chat_ids chat_ids_label recipient_state_dir seed_recipient_current_state \
+                    prepare_recipient_states prune_recipient_states project_primary_recipient_state \
+                    call_telegram_recipient for_each_telegram_recipient migrate_telegram_recipient \
+                    run_with_telegram_lock check_running release_running_lock trim_log_file log_cron \
+                    read_current_traffic_state read_monitor_health write_notification_state write_daily_report_state; do
+                    load_function "$1" "$helper" || return 1
+                done
+                ;;
+        esac
+    fi
     case "$2" in
         config_wizard_collect|config_set_cli)
             load_function "$1" config_start_day_note || return 1
@@ -84,10 +102,13 @@ load_function() {
                 load_function "$1" "$helper" || return 1
             done
             if [ "$2" = update_scripts ]; then
-                for helper in acquire_lifecycle_lock release_lifecycle_lock update_scripts_locked; do
+                for helper in acquire_lifecycle_lock release_lifecycle_lock update_scripts_locked backup_telegram_delivery_state; do
                     load_function "$1" "$helper" || return 1
                 done
             fi
+            ;;
+        rollback_script_update)
+            load_function "$1" restore_telegram_delivery_state || return 1
             ;;
         uninstall_lite)
             for helper in acquire_lifecycle_lock release_lifecycle_lock uninstall_lite_locked; do
@@ -2245,6 +2266,11 @@ test_telegram_plain_config_round_trip() {
     local work expected_name
     work=$(mktemp -d "$TEST_ROOT/telegram-round-trip.XXXXXX") || return 1
     CONFIG_FILE="$work/config"
+    WORK_DIR="$work" TG_LOCK_FILE="$work/tg.lock" CRON_LOG="$work/cron.log"
+    CRON_LOG_MAX_LINES=2000
+    LAST_NOTIFICATION_FILE="$work/last_traffic_notification"
+    LAST_DAILY_REPORT_FILE="$work/last_daily_report"
+    MONITOR_ALERT_STATE_FILE="$work/last_monitor_alert"
     BOT_TOKEN='123456:test-token'
     CHAT_ID='-10012345'
     DAILY_REPORT_TIME='09:30'
@@ -5080,7 +5106,7 @@ test_main_cli_dispatch_and_exit_codes() {
     done
     # 已知命令、参数不对。
     for args in 'version extra' 'check extra' 'config bogus' 'config show extra' 'telegram bogus' \
-        'telegram test extra' grace 'grace 5 6' 'pause now' 'update --bogus' 'uninstall now' \
+        'telegram test extra' 'telegram recipients' 'telegram recipients 1 2' grace 'grace 5 6' 'pause now' 'update --bogus' 'uninstall now' \
         '--install --bogus' '--config extra' 'logs a b'; do
         rc=0
         # shellcheck disable=SC2086
@@ -5118,6 +5144,7 @@ test_main_cli_dispatch_and_exit_codes() {
     expect_dispatch "run $MACHINE_LIMIT_SCRIPT --grace 30" grace 30 || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --test" telegram test || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --report" telegram report || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --recipients 42,-10042" telegram recipients '42,-10042' || return 1
     expect_dispatch "bash $WORK_DIR/$TELEGRAM_SCRIPT" telegram || return 1
     expect_dispatch "update $UPDATE_PROXY_BASE" update --mirror || return 1
     expect_dispatch menu
@@ -5596,7 +5623,7 @@ test_tg20_menu_layout_no_color() {
     out=$(NO_COLOR=1 COLUMNS=80 telegram_menu_render true < /dev/null 2>/dev/null) || return 1
     ! grep -q "$(printf '\033')" <<< "$out" || return 1
     grep -Fq 'Telegram 通知 · 已启用，每日 08:00（Asia/Shanghai）发送日报' <<< "$out" || return 1
-    grep -Fq 'Token 1234…cret · Chat ID -100…7890' <<< "$out" || return 1
+    grep -Fq 'Token 1234…cret · 接收者 1 个：-100…7890' <<< "$out" || return 1
     ! grep -Fq 'AAHsecret' <<< "$out" || return 1
     ! grep -Fq '1001234567890' <<< "$out" || return 1
     grep -Fq '80%、90%' <<< "$out" || return 1
@@ -5771,6 +5798,10 @@ test_tg20_warn_percents_config_compat() {
     work=$(mktemp -d "$TEST_ROOT/tg20-warncfg.XXXXXX") || return 1
     WORK_DIR="$work"
     CONFIG_FILE="$work/config"
+    TG_LOCK_FILE="$work/tg.lock" CRON_LOG="$work/cron.log" CRON_LOG_MAX_LINES=2000
+    LAST_NOTIFICATION_FILE="$work/last_traffic_notification"
+    LAST_DAILY_REPORT_FILE="$work/last_daily_report"
+    MONITOR_ALERT_STATE_FILE="$work/last_monitor_alert"
     tg20_load normalize_warn_percents warn_percents_label read_config write_config write_config_value \
         decode_legacy_config_value || return 1
     is_valid_timezone() { return 0; }
@@ -6299,8 +6330,8 @@ test_tg20_setup_and_bot_flows_confirm_before_saving() {
         'locked enable_telegram_notifications' 'locked send_test_message' test-message)" ] || return 1
     [ "$TG_DISABLED" = false ] || return 1
     grep -Fq '格式不对：Token' "$work/out" || return 1
-    grep -Fq '格式不对：Chat ID' "$work/out" || return 1
-    grep -Fq 'Token 1234…cret · Chat ID -100…7890' "$work/out" || return 1
+    grep -Fq '格式不对：接收者' "$work/out" || return 1
+    grep -Fq 'Token 1234…cret · 接收者 1 个：-100…7890' "$work/out" || return 1
     ! grep -Fq 'AAHsecret' "$work/out" || return 1
     grep -Fq '08:30（UTC）' "$work/out" || return 1
     grep -Fq '80%、90%' "$work/out" || return 1
@@ -6330,7 +6361,7 @@ test_tg20_setup_and_bot_flows_confirm_before_saving() {
     [ "$CHAT_ID" = -1009876543210 ] && [ "$BOT_TOKEN" = 123456789:AAHsecretsecretsecret ] || return 1
     [ "$(tg20_count write "$work/calls")" = 1 ] || return 1
     ! grep -Fxq test-message "$work/calls" || return 1
-    grep -Fq 'Chat ID -100…3210' "$work/out" || return 1
+    grep -Fq '接收者 1 个：-100…3210' "$work/out" || return 1
     # 没有改动：不确认、不写。
     rm -f "$work/calls"
     printf '%s\n' '' '' '' > "$work/input"
@@ -7656,6 +7687,9 @@ source "$ROOT_DIR/tests/ntc21-features-regression.sh"
 source "$ROOT_DIR/tests/ntc21-crontab-regression.sh"
 # shellcheck source=tests/ntc21-explain-regression.sh disable=SC1091
 source "$ROOT_DIR/tests/ntc21-explain-regression.sh"
+
+# shellcheck source=tests/ntc22-telegram-regression.sh disable=SC1091
+source "$ROOT_DIR/tests/ntc22-telegram-regression.sh"
 
 test_default_crontab_lock_unchanged() {
     local after

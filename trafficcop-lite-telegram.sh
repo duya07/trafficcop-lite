@@ -814,10 +814,12 @@ check_running() {
         exec 8>&-
         return 1
     fi
+    TG_LOCK_HELD=true
     trap 'flock -u 8 2>/dev/null || true; trim_log_file "$CRON_LOG" "$CRON_LOG_MAX_LINES"' EXIT
 }
 
 release_running_lock() {
+    TG_LOCK_HELD=false
     flock -u 8 2>/dev/null || true
     exec 8>&-
     trap 'trim_log_file "$CRON_LOG" "$CRON_LOG_MAX_LINES"' EXIT
@@ -1015,7 +1017,7 @@ read_config() {
 
     chmod 600 "$CONFIG_FILE" 2>/dev/null || true
 
-    unset BOT_TOKEN CHAT_ID DAILY_REPORT_TIME REPORT_TIMEZONE MACHINE_NAME TG_DISABLED WARN_PERCENTS
+    unset BOT_TOKEN CHAT_ID CHAT_IDS DAILY_REPORT_TIME REPORT_TIMEZONE MACHINE_NAME TG_DISABLED WARN_PERCENTS
     # 旧配置没有开关字段时保持原行为：自动通知默认开启。
     while IFS='=' read -r key raw_value || [ -n "$key$raw_value" ]; do
         raw_value=${raw_value%$'\r'}
@@ -1028,7 +1030,7 @@ read_config() {
             continue
         fi
         case "$key" in
-            BOT_TOKEN|CHAT_ID|DAILY_REPORT_TIME|REPORT_TIMEZONE|MACHINE_NAME|TG_DISABLED|WARN_PERCENTS)
+            BOT_TOKEN|CHAT_ID|CHAT_IDS|DAILY_REPORT_TIME|REPORT_TIMEZONE|MACHINE_NAME|TG_DISABLED|WARN_PERCENTS)
                 if [ "$config_format" = "plain-v2" ]; then
                     value="$raw_value"
                 elif ! value=$(decode_legacy_config_value "$raw_value"); then
@@ -1041,6 +1043,15 @@ read_config() {
         esac
     done < "$CONFIG_FILE"
 
+    if [ -z "${CHAT_IDS-${CHAT_ID:-}}" ]; then
+        TG_CONFIG_ERROR="配置不完整"
+        return 1
+    fi
+    if ! CHAT_IDS=$(normalize_chat_ids "${CHAT_IDS-${CHAT_ID:-}}"); then
+        TG_CONFIG_ERROR="接收者列表无效（最多 10 个数字 ID 或 @频道名）"
+        return 1
+    fi
+    CHAT_ID="${CHAT_IDS%%,*}"
     REPORT_TIMEZONE="${REPORT_TIMEZONE:-Asia/Shanghai}"
     TG_DISABLED="${TG_DISABLED:-false}"
     if ! $warn_seen; then
@@ -1091,11 +1102,19 @@ write_config_value() {
 
 # 原子写入整份配置（成功时不输出，由调用方说明结果）。
 write_config() {
+    local normalized
+    normalized=$(normalize_chat_ids "${CHAT_IDS:-${CHAT_ID:-}}") || return 1
+    CHAT_IDS="$normalized" CHAT_ID="${normalized%%,*}"
+    if [ "${TG_LOCK_HELD:-false}" != true ]; then
+        run_with_telegram_lock write_config
+        return $?
+    fi
     local tmp_file="${CONFIG_FILE}.tmp.$$"
     if ! {
         printf 'CONFIG_FORMAT=plain-v2\n'
         write_config_value "BOT_TOKEN" "$BOT_TOKEN"
         write_config_value "CHAT_ID" "$CHAT_ID"
+        write_config_value "CHAT_IDS" "$CHAT_IDS"
         write_config_value "DAILY_REPORT_TIME" "$DAILY_REPORT_TIME"
         write_config_value "REPORT_TIMEZONE" "${REPORT_TIMEZONE:-Asia/Shanghai}"
         write_config_value "MACHINE_NAME" "$MACHINE_NAME"
@@ -1107,7 +1126,9 @@ write_config() {
         return 1
     fi
     chmod 600 "$tmp_file" 2>/dev/null || true
+    prepare_recipient_states || { rm -f "$tmp_file"; return 1; }
     mv -f "$tmp_file" "$CONFIG_FILE" || { rm -f "$tmp_file"; ntc_operation_log telegram-config failure; return 1; }
+    prune_recipient_states && project_primary_recipient_state || return 1
     ntc_operation_log telegram-config success
 }
 
@@ -1150,13 +1171,250 @@ warn_percents_label() {
     fi
 }
 
+# 接收者列表保持输入顺序，任何一项非法都拒绝整组。旧 CHAT_ID 仍作为首项保留。
+normalize_chat_ids() {
+    local raw="${1:-}" item out='' canonical
+    local -a items=() seen=()
+    raw=${raw//,/ }
+    raw=${raw//$'\t'/ }
+    [[ "$raw" != *$'\n'* && "$raw" != *$'\r'* ]] || return 1
+    read -r -a items <<< "$raw"
+    for item in "${items[@]}"; do
+        [[ "$item" =~ ^-?[0-9]+$ || "$item" =~ ^@[A-Za-z0-9_]{4,}$ ]] || return 1
+        canonical="$item"
+        # 数字按字面十进制去掉前导零，不做可能溢出的 shell 算术。
+        if [[ "$item" =~ ^-?[0-9]+$ ]]; then
+            canonical=$(printf '%s' "$item" | sed -E 's/^(-?)0+([0-9])/\1\2/')
+        fi
+        [[ " ${seen[*]} " != *" $canonical "* ]] || continue
+        seen+=("$canonical")
+        [ "${#seen[@]}" -le 10 ] || return 1
+        out+="${out:+,}$canonical"
+    done
+    [ -n "$out" ] || return 1
+    printf '%s' "$out"
+}
+
+chat_ids_label() {
+    local id out='' list="${1:-${CHAT_IDS:-${CHAT_ID:-}}}"
+    local -a ids=()
+    IFS=',' read -r -a ids <<< "$list"
+    for id in "${ids[@]}"; do out+="${out:+、}$(ntc_mask "$id")"; done
+    printf '%s 个：%s' "${#ids[@]}" "$out"
+}
+
+recipient_state_dir() {
+    local digest
+    digest=$(printf '%s' "$1" | sha256sum) || return 1
+    digest=${digest%% *}
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf '%s/telegram-recipients/%s' "$WORK_DIR" "$digest"
+}
+
+# 新增接收者以当前事件为基线，不补过去的状态/预警/日报/监控异常。
+seed_recipient_current_state() {
+    local dir="$1" status='' cycle='' sent='' level percent=0 today now_time
+    local LAST_NOTIFICATION_FILE="$1/last_traffic_notification"
+    local LAST_DAILY_REPORT_FILE="$1/last_daily_report"
+    local -a levels=()
+    cycle=$(cat "$PERIOD_STATE_FILE" 2>/dev/null || true)
+    [[ "$cycle" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || cycle=''
+    if read_current_traffic_state; then
+        case "$CURRENT_TRAFFIC_STATUS" in
+            normal) status=正常 ;; limited) status=限速 ;; shutdown) status=关机 ;;
+            shutdown_external) status=外部关机计划 ;; grace) status=宽限 ;; paused) status=暂停 ;;
+        esac
+        percent=$(ntc_percent "$CURRENT_TRAFFIC_USAGE" "$CURRENT_TRAFFIC_LIMIT") || percent=0
+        IFS=',' read -r -a levels <<< "${WARN_PERCENTS:-off}"
+        for level in "${levels[@]}"; do
+            [[ "$level" =~ ^[0-9]{1,2}$ ]] || continue
+            [ "$percent" -lt "$((10#$level))" ] || sent+="${sent:+,}$level"
+        done
+    fi
+    write_notification_state "$status" "$cycle" "$cycle" "$sent" || return 1
+    read -r now_time today <<< "$(TZ="$REPORT_TIMEZONE" date '+%H:%M %Y-%m-%d')"
+    if [[ "$now_time" > "$DAILY_REPORT_TIME" || "$now_time" = "$DAILY_REPORT_TIME" ]]; then
+        write_daily_report_state "$today" || return 1
+    fi
+    if read_monitor_health && { [ "$MONITOR_HEALTH" = error ] || [ "$MONITOR_HEALTH_AGE" -gt "$MONITOR_STALE_SECONDS" ]; }; then
+        date +%s > "$dir/last_monitor_alert" || return 1
+        chmod 600 "$dir/last_monitor_alert" || return 1
+    fi
+}
+
+# 全部目录在任何通知发出前建立。首次复制旧全局标记给每个人；之后只为新 ID 建当前基线。
+prepare_recipient_states() {
+    local root="$WORK_DIR/telegram-recipients" id dir staged file i initial=false
+    local -a ids=() sources=("${LAST_NOTIFICATION_FILE:-}" "${LAST_DAILY_REPORT_FILE:-}" "${MONITOR_ALERT_STATE_FILE:-}")
+    local -a names=(last_traffic_notification last_daily_report last_monitor_alert)
+    [ ! -L "$root" ] || return 1
+    if [ -e "$root" ]; then [ -d "$root" ] && [ -O "$root" ] || return 1; fi
+    mkdir -p "$root" && chmod 700 "$root" || return 1
+    [ -f "$root/.initialized" ] || initial=true
+    IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
+    for id in "${ids[@]}"; do
+        dir=$(recipient_state_dir "$id") || return 1
+        [ ! -L "$dir" ] || return 1
+        if [ -d "$dir" ]; then
+            [ -O "$dir" ] && chmod 700 "$dir" || return 1
+            continue
+        fi
+        staged="$dir.tmp.$$"
+        mkdir -m 700 "$staged" || return 1
+        if $initial; then
+            for i in "${!sources[@]}"; do
+                file=${sources[i]}
+                if [ -L "$file" ] || { [ -f "$file" ] &&
+                    ! { cp "$file" "$staged/${names[i]}" && chmod 600 "$staged/${names[i]}"; }; }; then
+                    rm -rf -- "$staged"
+                    return 1
+                fi
+            done
+        elif ! seed_recipient_current_state "$staged"; then
+            rm -rf -- "$staged"
+            return 1
+        fi
+        # staged 仅由已验证的摘要路径追加固定后缀而来，完整落盘后才发布。
+        if ! mv "$staged" "$dir"; then
+            rm -rf -- "$staged"
+            return 1
+        fi
+    done
+    if [ ! -f "$root/.initialized" ]; then
+        printf '1\n' > "$root/.initialized.tmp.$$" && chmod 600 "$root/.initialized.tmp.$$" &&
+            mv -f "$root/.initialized.tmp.$$" "$root/.initialized" || return 1
+    fi
+    return 0
+}
+
+prune_recipient_states() {
+    local root="$WORK_DIR/telegram-recipients" dir key id keep
+    local -a ids=()
+    [ -d "$root" ] || return 0
+    IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
+    for dir in "$root"/*; do
+        [ -e "$dir" ] || continue
+        key=${dir##*/}
+        [[ "$key" =~ ^[a-f0-9]{64}$ ]] && [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+        keep=false
+        for id in "${ids[@]}"; do [ "$dir" != "$(recipient_state_dir "$id")" ] || keep=true; done
+        # dir 的绝对前缀和摘要均已验证，不能删除根目录或配置路径。
+        $keep || rm -rf -- "${root:?}/${key:?}" || return 1
+    done
+}
+
+project_primary_recipient_state() {
+    local primary="${CHAT_IDS%%,*}" dir source target i
+    local -a names=(last_traffic_notification last_daily_report last_monitor_alert)
+    local -a targets=("${LAST_NOTIFICATION_FILE:-$WORK_DIR/last_traffic_notification}" "${LAST_DAILY_REPORT_FILE:-$WORK_DIR/last_daily_report}" "${MONITOR_ALERT_STATE_FILE:-$WORK_DIR/last_monitor_alert}")
+    dir=$(recipient_state_dir "$primary") || return 1
+    for i in "${!names[@]}"; do
+        source="$dir/${names[i]}"; target=${targets[i]}
+        if [ -f "$source" ]; then
+            cp "$source" "$target.tmp.$$" && chmod 600 "$target.tmp.$$" && mv -f "$target.tmp.$$" "$target" || return 1
+        else
+            rm -f "$target" || return 1
+        fi
+    done
+}
+
+# 在现有 TG 锁内分别绑定 ID 和三个状态路径，复用原来的预记/发送/回退函数。
+call_telegram_recipient() {
+    local CHAT_ID="$1" TG_ACTIVE_RECIPIENT="$1" dir="$2"
+    local LAST_NOTIFICATION_FILE="$2/last_traffic_notification"
+    local LAST_DAILY_REPORT_FILE="$2/last_daily_report"
+    local MONITOR_ALERT_STATE_FILE="$2/last_monitor_alert"
+    shift 2
+    "$@"
+}
+
+for_each_telegram_recipient() {
+    local id dir status=0 child_status last_error='' list="${CHAT_IDS:-$CHAT_ID}"
+    local -a ids=()
+    # 群迁移可能把两个列表项归并到同一会话；一轮内同一正文只实际投递一次。
+    local -A TG_ROUND_DELIVERED=()
+    if [ "${TG_LOCK_HELD:-false}" != true ]; then
+        run_with_telegram_lock for_each_telegram_recipient "$@"
+        return $?
+    fi
+    prepare_recipient_states || return 1
+    IFS=',' read -r -a ids <<< "$list"
+    for id in "${ids[@]}"; do
+        dir=$(recipient_state_dir "$id") || return 1
+        child_status=0
+        call_telegram_recipient "$id" "$dir" "$@" || child_status=$?
+        if [ "$child_status" -ne 0 ]; then
+            status=1
+            last_error="${last_error:+$last_error；}$(ntc_mask "$id")：${TG_SEND_ERROR:-发送或状态保存失败}"
+        fi
+        [ "$child_status" -eq 0 ] || log_cron "接收者 $(ntc_mask "$id")：${TG_SEND_ERROR:-发送或状态保存失败}"
+    done
+    CHAT_ID="${CHAT_IDS%%,*}"
+    project_primary_recipient_state || status=1
+    TG_SEND_ERROR="$last_error"
+    return "$status"
+}
+
+set_telegram_recipients() {
+    local normalized
+    normalized=$(normalize_chat_ids "${1:-}") || { ui_err '接收者无效：最多 10 个数字 ID 或 @频道名，用逗号或空格分隔。'; return 2; }
+    read_config || return 1
+    CHAT_IDS="$normalized" CHAT_ID="${normalized%%,*}"
+    write_config || return 1
+    ui_ok "接收者已保存（$(chat_ids_label)）。"
+}
+
+# migrate_to_chat_id 仅替换当前发送目标；状态随该项搬迁，首项兼容字段同步。
+migrate_telegram_recipient() {
+    local old="$CHAT_ID" new="$1" id replacement='' old_dir new_dir tmp state_moved=false
+    local -a ids=()
+    [[ "$new" =~ ^-?[0-9]+$ ]] && [ "$new" != "$old" ] || return 1
+    IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
+    for id in "${ids[@]}"; do
+        [ "$id" != "$old" ] || id="$new"
+        replacement+="${replacement:+,}$id"
+    done
+    replacement=$(normalize_chat_ids "$replacement") || return 1
+    old_dir=$(recipient_state_dir "$old") && new_dir=$(recipient_state_dir "$new") || return 1
+    tmp="$CONFIG_FILE.migrate.$$"
+    if ! awk -v ids="$replacement" -v first="${replacement%%,*}" '
+        /^CHAT_IDS=/ { next }
+        /^CHAT_ID=/ { print "CHAT_ID=" first; print "CHAT_IDS=" ids; next }
+        { print }
+    ' "$CONFIG_FILE" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! chmod 600 "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [ -d "$old_dir" ] && [ ! -e "$new_dir" ]; then
+        mv "$old_dir" "$new_dir" || { rm -f "$tmp"; return 1; }
+        state_moved=true
+    fi
+    if ! mv -f "$tmp" "$CONFIG_FILE"; then
+        if $state_moved; then
+            mv "$new_dir" "$old_dir" || return 1
+        fi
+        rm -f "$tmp"
+        return 1
+    fi
+    CHAT_IDS="$replacement" CHAT_ID="$new" TG_ACTIVE_RECIPIENT="$new"
+    if [ -d "$new_dir" ]; then
+        LAST_NOTIFICATION_FILE="$new_dir/last_traffic_notification"
+        LAST_DAILY_REPORT_FILE="$new_dir/last_daily_report"
+        MONITOR_ALERT_STATE_FILE="$new_dir/last_monitor_alert"
+    fi
+}
+
 # 依次询问 Bot Token、Chat ID、机器名，结果写入 NEW_BOT_TOKEN、NEW_CHAT_ID、NEW_MACHINE_NAME。
 # 回车保留当前值；Token、Chat ID 只显示遮挡后的形式。任何一步读到 EOF 返回 1（视为取消）。
 prompt_bot_settings() {
-    local answer hint default_name
+    local answer hint default_name normalized
 
     NEW_BOT_TOKEN="${BOT_TOKEN:-}"
-    NEW_CHAT_ID="${CHAT_ID:-}"
+    NEW_CHAT_ID="${CHAT_IDS:-${CHAT_ID:-}}"
     NEW_MACHINE_NAME="${MACHINE_NAME:-}"
 
     while true; do
@@ -1175,17 +1433,17 @@ prompt_bot_settings() {
     done
 
     while true; do
-        hint="Chat ID（个人或群组的数字 ID，频道可填 @用户名）"
-        [ -z "$NEW_CHAT_ID" ] || hint+=" [当前 $(ntc_mask "$NEW_CHAT_ID")，回车保留]"
+        hint="接收者（最多 10 个数字 ID 或 @频道名，逗号或空格分隔）"
+        [ -z "$NEW_CHAT_ID" ] || hint+=" [当前 $(chat_ids_label "$NEW_CHAT_ID")，回车保留]"
         ui_read answer "$hint" || return 1
         if [ -z "$answer" ]; then
             [ -z "$NEW_CHAT_ID" ] || break
             ui_warn "Chat ID 不能为空。"
-        elif [[ "$answer" =~ ^-?[0-9]+$ || "$answer" =~ ^@[A-Za-z0-9_]{4,}$ ]]; then
-            NEW_CHAT_ID="$answer"
+        elif normalized=$(normalize_chat_ids "$answer"); then
+            NEW_CHAT_ID="$normalized"
             break
         else
-            ui_warn "格式不对：Chat ID 是一串数字（群组以 -100 开头），或频道的 @用户名。"
+            ui_warn "格式不对：接收者请填最多 10 个数字 ID 或 @频道名，用逗号或空格分隔。"
         fi
     done
 
@@ -1238,7 +1496,7 @@ initial_config() {
     fi
     WARN_PERCENTS="${WARN_PERCENTS:-80,90}"
     printf '\n'
-    ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · Chat ID $(ntc_mask "$NEW_CHAT_ID")"
+    ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · 接收者 $(chat_ids_label "$NEW_CHAT_ID")"
     ui_kv "机器名" "$NEW_MACHINE_NAME"
     ui_kv "每日报告" "$NEW_REPORT_TIME（$NEW_REPORT_TIMEZONE）"
     ui_kv "阈值预警" "$(warn_percents_label "$WARN_PERCENTS")（之后可在菜单里修改）"
@@ -1247,7 +1505,8 @@ initial_config() {
         return 1
     fi
     BOT_TOKEN="$NEW_BOT_TOKEN"
-    CHAT_ID="$NEW_CHAT_ID"
+    CHAT_IDS="$NEW_CHAT_ID"
+    CHAT_ID="${NEW_CHAT_ID%%,*}"
     MACHINE_NAME="$NEW_MACHINE_NAME"
     DAILY_REPORT_TIME="$NEW_REPORT_TIME"
     REPORT_TIMEZONE="$NEW_REPORT_TIMEZONE"
@@ -1270,7 +1529,7 @@ initial_config() {
 
 # 菜单「设置机器人与机器名」：回车保留当前值；有改动时摘要确认后保存，保存后询问是否发送测试消息。
 configure_bot() {
-    local old_token="${BOT_TOKEN:-}" old_chat="${CHAT_ID:-}" old_name="${MACHINE_NAME:-}"
+    local old_token="${BOT_TOKEN:-}" old_chat="${CHAT_IDS:-${CHAT_ID:-}}" old_name="${MACHINE_NAME:-}"
 
     ui_title "设置机器人与机器名" "回车保留当前值"
     if ! prompt_bot_settings; then
@@ -1283,18 +1542,20 @@ configure_bot() {
         return 0
     fi
     printf '\n'
-    ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · Chat ID $(ntc_mask "$NEW_CHAT_ID")"
+    ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · 接收者 $(chat_ids_label "$NEW_CHAT_ID")"
     ui_kv "机器名" "$NEW_MACHINE_NAME"
     if ! ui_confirm "保存？" y; then
         ui_warn "已取消，配置未改动。"
         return 1
     fi
     BOT_TOKEN="$NEW_BOT_TOKEN"
-    CHAT_ID="$NEW_CHAT_ID"
+    CHAT_IDS="$NEW_CHAT_ID"
+    CHAT_ID="${NEW_CHAT_ID%%,*}"
     MACHINE_NAME="$NEW_MACHINE_NAME"
     if ! write_config; then
         BOT_TOKEN="$old_token"
-        CHAT_ID="$old_chat"
+        CHAT_IDS="$old_chat"
+        CHAT_ID="${old_chat%%,*}"
         MACHINE_NAME="$old_name"
         ui_err "保存失败：无法写入 $CONFIG_FILE，配置保持原样。"
         return 1
@@ -1404,12 +1665,21 @@ toggle_notifications() {
 # 失败时返回 1，并把可读的原因写入 TG_SEND_ERROR（菜单与 --test 用它说明为什么失败）。
 # 不用 curl -f：保留 Telegram 的 HTTP 状态码与错误说明，才能区分 Token 无效、会话不对、被限流等情况。
 telegram_send_message() {
+    if [ -n "${CHAT_IDS:-}" ] && [ -z "${TG_ACTIVE_RECIPIENT:-}" ]; then
+        for_each_telegram_recipient telegram_send_message "$@"
+        return $?
+    fi
     local message="$1"
     local response status=0 http_code body description
-    local api_url curl_url
+    local api_url curl_url migrated_id round_key=''
 
     TG_SEND_ERROR=""
     message="${message//%0A/$'\n'}"
+    if [ -n "${TG_ACTIVE_RECIPIENT:-}" ] && declare -p TG_ROUND_DELIVERED >/dev/null 2>&1; then
+        round_key=$(printf '%s\n%s' "$CHAT_ID" "$message" | sha256sum) || return 1
+        round_key=${round_key%% *}
+        [ -z "${TG_ROUND_DELIVERED[$round_key]:-}" ] || return 0
+    fi
     api_url="https://api.telegram.org/bot${BOT_TOKEN}/sendMessage"
     curl_url="${api_url//\\/\\\\}"
     curl_url="${curl_url//\"/\\\"}"
@@ -1433,7 +1703,18 @@ telegram_send_message() {
     body="${response%$'\n'*}"
     [ "$body" != "$response" ] || body=""
     if [ "$http_code" = 200 ] && printf '%s\n' "$body" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
+        [ -z "$round_key" ] || TG_ROUND_DELIVERED[$round_key]=1
+        [ -z "${TG_ACTIVE_RECIPIENT:-}" ] || log_cron "接收者 $(ntc_mask "$CHAT_ID")：发送成功"
         return 0
+    fi
+    # Telegram 升级群组时返回新 ID；至多迁移重试一次，不影响其他接收者。
+    if [ "$http_code" = 400 ] && [ "${TG_MIGRATION_RETRY:-false}" != true ]; then
+        migrated_id=$(printf '%s\n' "$body" | sed -nE 's/.*"migrate_to_chat_id"[[:space:]]*:[[:space:]]*(-?[0-9]+).*/\1/p')
+        if [ -n "$migrated_id" ] && migrate_telegram_recipient "$migrated_id"; then
+            local TG_MIGRATION_RETRY=true
+            telegram_send_message "$message"
+            return $?
+        fi
     fi
     description=$(printf '%s\n' "$body" | sed -n 's/.*"description"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
     case "$http_code" in
@@ -1784,6 +2065,10 @@ check_threshold_warnings() {
 # 该推一次的通知都先记状态、再发送，发送失败再撤回：状态文件写不进去时宁可这一轮不发，
 # 也不会每分钟重复推送。有任何一条没发出去返回 1（下次运行重试），不打印「检查完成」之类的提示。
 check_and_notify() {
+    if [ -n "${CHAT_IDS:-}" ] && [ -z "${TG_ACTIVE_RECIPIENT:-}" ]; then
+        for_each_telegram_recipient check_and_notify
+        return $?
+    fi
     local cycle_event current_status="" traffic_ok=false failed=false status_kind=""
     local next_status next_cycle next_warn_period next_warn_sent
     local saved_status saved_cycle saved_warn_period saved_warn_sent force_write=false
@@ -2086,6 +2371,10 @@ read_monitor_health() {
 # 监控异常提醒：监控报告错误，或健康状态长时间未更新（cron 未运行、脚本被删等）时提醒，
 # 按 MONITOR_ALERT_INTERVAL 限频；恢复后发送一次“已恢复”。监控被主动禁用时不提醒。
 check_monitor_health() {
+    if [ -n "${CHAT_IDS:-}" ] && [ -z "${TG_ACTIVE_RECIPIENT:-}" ]; then
+        for_each_telegram_recipient check_monitor_health
+        return $?
+    fi
     local reason="" now last_alert=0 previous_alert="" had_alert=false tmp_file
     read_monitor_health || return 0
     if [ "$MONITOR_HEALTH" = disabled ]; then
@@ -2186,6 +2475,10 @@ daily_report() {
 # cron：到了报告时间（REPORT_TIMEZONE）且今天还没发过就发日报。先写「今天已发」再发送，发送失败再撤回：
 # 记录写不进去时宁可不发，也不会每分钟重复推送。
 run_cron_daily_report() {
+    if [ -n "${CHAT_IDS:-}" ] && [ -z "${TG_ACTIVE_RECIPIENT:-}" ]; then
+        for_each_telegram_recipient run_cron_daily_report
+        return $?
+    fi
     local current_time current_date last_report_date clock_snapshot
 
     clock_snapshot=$(TZ="$REPORT_TIMEZONE" date '+%H:%M %Y-%m-%d') || return 1
@@ -2248,6 +2541,7 @@ NTC Telegram 通知 v$SCRIPT_VERSION
 用法: trafficcop-lite-telegram.sh [选项]
 
   （无参数）   打开 Telegram 通知菜单
+  --recipients "ID1,ID2"  设置接收者（最多 10 个，空格也可分隔）
   --test       发送一条测试消息
   --report     立即发送一次日报（不影响定时日报）
   -cron        定时任务入口（每分钟运行一次，启用通知时自动安装）
@@ -2281,7 +2575,7 @@ telegram_menu_render() {
         subtitle="已启用，每日 ${DAILY_REPORT_TIME:-?}（${REPORT_TIMEZONE:-?}）发送日报"
     fi
     ui_title "Telegram 通知" "$subtitle"
-    ui_kv "机器人" "Token $(ntc_mask "${BOT_TOKEN:-}") · Chat ID $(ntc_mask "${CHAT_ID:-}")"
+    ui_kv "机器人" "Token $(ntc_mask "${BOT_TOKEN:-}") · 接收者 $(chat_ids_label)"
     ui_kv "机器名" "${MACHINE_NAME:-}"
     if [ "${WARN_PERCENTS:-off}" = off ]; then
         ui_kv "预警档位" "已关闭"
@@ -2366,7 +2660,7 @@ telegram_menu() {
 # 入口。无参数：菜单；-cron：定时任务；--test / --report：发测试消息 / 立即发日报（不读标准输入）。
 main() {
     case "$#:${1:-}" in
-        0:|1:-cron|1:--test|1:--report) ;;
+        0:|1:-cron|1:--test|1:--report|2:--recipients) ;;
         1:-h|1:--help)
             telegram_usage
             return 0
@@ -2380,6 +2674,11 @@ main() {
     debug_log "进入主任务，参数=${1:-（无）}"
 
     case "${1:-}" in
+        --recipients)
+            check_runtime_dependencies cli || return 1
+            run_with_telegram_lock set_telegram_recipients "$2"
+            return $?
+            ;;
         -cron)
             check_runtime_dependencies cron || return 1
             check_running || return 1
@@ -2420,7 +2719,7 @@ main() {
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     # 只看帮助或参数不对时不建目录、不写日志（有效参数与 main 里的分支保持一致）。
     case "$#:${1:-}" in
-        0:|1:-cron|1:--test|1:--report)
+        0:|1:-cron|1:--test|1:--report|2:--recipients)
             umask 077
             mkdir -p "$WORK_DIR"
             chmod 700 "$WORK_DIR" 2>/dev/null || true

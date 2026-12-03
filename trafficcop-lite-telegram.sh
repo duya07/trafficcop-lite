@@ -1101,13 +1101,13 @@ write_config_value() {
     printf '%s=%s\n' "$key" "$value"
 }
 
-# 原子写入整份配置（成功时不输出，由调用方说明结果）。
+# 原子写入整份配置。群迁移可附带旧、新接收者，让标记也在同一事务内发布。
 write_config() {
-    local normalized
+    local normalized migration_from="${1:-}" migration_to="${2:-}"
     normalized=$(normalize_chat_ids "${CHAT_IDS:-${CHAT_ID:-}}") || return 1
     CHAT_IDS="$normalized" CHAT_ID="${normalized%%,*}"
     if [ "${TG_LOCK_HELD:-false}" != true ]; then
-        run_with_telegram_lock write_config
+        run_with_telegram_lock write_config "$migration_from" "$migration_to"
         return $?
     fi
     local tmp_file="${CONFIG_FILE}.tmp.$$" transaction status=0
@@ -1134,7 +1134,10 @@ write_config() {
     local -a markers=("${LAST_NOTIFICATION_FILE:-$WORK_DIR/last_traffic_notification}"
         "${LAST_DAILY_REPORT_FILE:-$WORK_DIR/last_daily_report}"
         "${MONITOR_ALERT_STATE_FILE:-$WORK_DIR/last_monitor_alert}")
-    if stage_telegram_recipient_states "$transaction" "${markers[@]}"; then
+    if [ -n "$migration_from" ] && [ -n "${TG_ACTIVE_RECIPIENT:-}" ]; then
+        markers=("${TG_COMPAT_MARKERS[@]}")
+    fi
+    if stage_telegram_recipient_states "$transaction" "$migration_from" "$migration_to" "${markers[@]}"; then
         publish_telegram_config "$transaction" "$tmp_file" "${markers[@]}" || status=$?
     else
         status=1
@@ -1338,8 +1341,8 @@ project_primary_recipient_state() {
 
 # 用私有副本完成接收者初始化、清理和旧版兼容标记的投影。
 stage_telegram_recipient_states() {
-    local stage="$1/staged" root="$WORK_DIR/telegram-recipients" i
-    shift
+    local stage="$1/staged" root="$WORK_DIR/telegram-recipients" migration_from="$2" migration_to="$3" i
+    shift 3
     local -a markers=("$@") names=(last_traffic_notification last_daily_report last_monitor_alert)
     mkdir -m 700 "$stage" || return 1
     if [ -e "$root" ] || [ -L "$root" ]; then
@@ -1355,6 +1358,14 @@ stage_telegram_recipient_states() {
     local LAST_NOTIFICATION_FILE="$stage/last_traffic_notification"
     local LAST_DAILY_REPORT_FILE="$stage/last_daily_report"
     local MONITOR_ALERT_STATE_FILE="$stage/last_monitor_alert"
+    if [ -n "$migration_from" ]; then
+        local old_dir new_dir
+        old_dir=$(recipient_state_dir "$migration_from") && new_dir=$(recipient_state_dir "$migration_to") || return 1
+        # 已有目标保留自己的记录；没有目标时由旧 ID 继承，再统一清理旧路径。
+        if [ -d "$old_dir" ] && [ ! -e "$new_dir" ] && [ ! -L "$new_dir" ]; then
+            [ ! -L "$old_dir" ] && mv -T -- "$old_dir" "$new_dir" || return 1
+        fi
+    fi
     prepare_recipient_states && prune_recipient_states && project_primary_recipient_state
 }
 
@@ -1440,6 +1451,8 @@ publish_telegram_config() {
 
 # 在现有 TG 锁内绑定投递目标和三个状态路径，CHAT_ID 保持配置首项。
 call_telegram_recipient() {
+    local -a TG_COMPAT_MARKERS=("${LAST_NOTIFICATION_FILE:-$WORK_DIR/last_traffic_notification}"
+        "${LAST_DAILY_REPORT_FILE:-$WORK_DIR/last_daily_report}" "${MONITOR_ALERT_STATE_FILE:-$WORK_DIR/last_monitor_alert}")
     local TG_ACTIVE_RECIPIENT="$1"
     local LAST_NOTIFICATION_FILE="$2/last_traffic_notification"
     local LAST_DAILY_REPORT_FILE="$2/last_daily_report"
@@ -1486,7 +1499,7 @@ set_telegram_recipients() {
 
 # migrate_to_chat_id 仅替换当前发送目标；状态随该项搬迁，首项兼容字段同步。
 migrate_telegram_recipient() {
-    local old="${TG_ACTIVE_RECIPIENT:-$CHAT_ID}" new="$1" id replacement='' old_dir new_dir tmp moved_to='' retired=''
+    local old="${TG_ACTIVE_RECIPIENT:-$CHAT_ID}" new="$1" id replacement='' new_dir
     local -a ids=()
     [[ "$new" =~ ^-?[0-9]+$ ]] && [ "$new" != "$old" ] || return 1
     IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
@@ -1495,48 +1508,11 @@ migrate_telegram_recipient() {
         replacement+="${replacement:+,}$id"
     done
     replacement=$(normalize_chat_ids "$replacement") || return 1
-    old_dir=$(recipient_state_dir "$old") && new_dir=$(recipient_state_dir "$new") || return 1
-    tmp="$CONFIG_FILE.migrate.$$"
-    if ! awk -v ids="$replacement" -v first="${replacement%%,*}" '
-        /^CHAT_IDS=/ { next }
-        /^CHAT_ID=/ { print "CHAT_ID=" first; print "CHAT_IDS=" ids; next }
-        { print }
-    ' "$CONFIG_FILE" > "$tmp"; then
-        rm -f "$tmp"
-        return 1
-    fi
-    if ! chmod 600 "$tmp"; then
-        rm -f "$tmp"
-        return 1
-    fi
-    if [ -d "$old_dir" ]; then
-        moved_to="$new_dir"
-        if [ -e "$new_dir" ]; then
-            # 目标已有记录。先移出旧目录，配置写失败时仍可还原。
-            if ! retired=$(mktemp -d "$WORK_DIR/.telegram-migrate.XXXXXX"); then
-                rm -f "$tmp"
-                return 1
-            fi
-            moved_to="$retired/recipient"
-        fi
-        if ! mv -T -- "$old_dir" "$moved_to"; then
-            rm -f "$tmp"
-            [ -z "$retired" ] || rmdir -- "$retired"
-            return 1
-        fi
-    fi
-    if ! mv -f "$tmp" "$CONFIG_FILE"; then
-        rm -f "$tmp"
-        if [ -n "$moved_to" ] && ! mv -T -- "$moved_to" "$old_dir"; then
-            log_cron '群迁移失败，旧通知记录未能归位'
-            return 1
-        fi
-        [ -z "$retired" ] || rmdir -- "$retired"
-        return 1
-    fi
-    if [ -n "$retired" ] && ! rm -rf -- "${retired:?}"; then
-        log_cron '群迁移已保存，旧通知记录的临时目录未清理'
-    fi
+    new_dir=$(recipient_state_dir "$new") || return 1
+    (
+        CHAT_IDS="$replacement"
+        write_config "$old" "$new"
+    ) || return 1
     CHAT_IDS="$replacement" CHAT_ID="${replacement%%,*}" TG_ACTIVE_RECIPIENT="$new"
     if [ -d "$new_dir" ]; then
         LAST_NOTIFICATION_FILE="$new_dir/last_traffic_notification"

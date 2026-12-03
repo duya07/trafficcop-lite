@@ -279,7 +279,7 @@ test_ntc22_migration_failure_keeps_existing_destination_state() {
     old_before=$(sha256sum "$old_dir/last_traffic_notification") || return 1
     touch "$WORK_DIR/migrate"
     mv() {
-        if [[ "${*: -1}" == "$CONFIG_FILE" && " $* " == *'.migrate.'* ]]; then
+        if [ "${*: -1}" = "$CONFIG_FILE" ] && [ ! -e "$WORK_DIR/migration-write-fault" ]; then
             : > "$WORK_DIR/migration-write-fault"
             return 1
         fi
@@ -534,3 +534,76 @@ test_ntc221_empty_recipient_list_falls_back_to_legacy_id() {
     return "$result"
 }
 run_test 'empty or missing CHAT_IDS still delivers to the old single ID (2.2.1)' test_ntc221_empty_recipient_list_falls_back_to_legacy_id
+
+test_ntc222_migration_rolls_back_with_its_projection() {
+    local ids failure result=0
+    for ids in '-10042,42' '42,-10042'; do
+        for failure in projection config; do
+            (
+                local work old_dir new_dir marker expected errors=0
+                local -a state=(config telegram-recipients last_traffic_notification last_daily_report last_monitor_alert)
+                ntc22_tg_fixture || exit 1
+                work="$WORK_DIR"
+                main --recipients "$ids" >/dev/null && ntc22_tg_cron || exit 1
+                old_dir=$(recipient_state_dir -10042) || exit 1
+                new_dir=$(recipient_state_dir -10099) || exit 1
+                printf '2026-11-24\n' > "$old_dir/last_daily_report" || exit 1
+                printf '1795608000\n' > "$old_dir/last_monitor_alert" || exit 1
+                chmod 600 "$old_dir/last_monitor_alert" && project_primary_recipient_state || exit 1
+                mkdir "$WORK_DIR/before" || exit 1
+                for marker in "${state[@]}"; do
+                    [ ! -e "$WORK_DIR/$marker" ] || cp -a -- "$WORK_DIR/$marker" "$WORK_DIR/before/" || exit 1
+                done
+                : > "$WORK_DIR/requests"
+                : > "$WORK_DIR/migrate"
+                cp() {
+                    if [ "$failure" = projection ] && [[ "${*: -1}" == */last_traffic_notification.tmp.* ]] && [ ! -e "$work/fault" ]; then
+                        : > "$work/fault"
+                        return 1
+                    fi
+                    command cp "$@"
+                }
+                mv() {
+                    if [ "$failure" = config ] && [ "${*: -1}" = "$CONFIG_FILE" ] && [ ! -e "$work/fault" ]; then
+                        : > "$work/fault"
+                        return 1
+                    fi
+                    command mv "$@"
+                }
+                if main --test > "$WORK_DIR/test-output" 2>&1 || [ ! -f "$WORK_DIR/fault" ]; then
+                    printf 'migration did not report the injected %s failure (%s)\n' "$failure" "$ids" >&2
+                    exit 1
+                fi
+                for marker in "${state[@]}"; do
+                    if [ -e "$WORK_DIR/before/$marker" ]; then
+                        if ! diff -qr -- "$WORK_DIR/before/$marker" "$WORK_DIR/$marker"; then errors=1; fi
+                    elif [ -e "$WORK_DIR/$marker" ]; then
+                        errors=1
+                    fi
+                done
+                if [ "$errors" -ne 0 ] || [ ! -d "$old_dir" ] || [ -e "$new_dir" ]; then
+                    printf 'migration changed configuration or delivery state after %s failure (%s)\n' "$failure" "$ids" >&2
+                    errors=1
+                fi
+                if ! jq -es 'map(.chat) | contains(["-10042", "42"]) and index("-10099") == null' "$WORK_DIR/requests" >/dev/null; then
+                    printf 'migration addressed the new chat despite %s failure (%s)\n' "$failure" "$ids" >&2
+                    errors=1
+                fi
+                [ "$errors" -eq 0 ] || exit 1
+                if compgen -G "$WORK_DIR/.telegram-save.*" >/dev/null || compgen -G "$WORK_DIR/.telegram-migrate.*" >/dev/null; then exit 1; fi
+                : > "$WORK_DIR/requests"
+                main --test >/dev/null || exit 1
+                expected="${ids/-10042/-10099}"
+                [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = "$expected" ] || exit 1
+                [ "$(ntc_kv "$CONFIG_FILE" CHAT_ID)" = "${expected%%,*}" ] || exit 1
+                [ ! -e "$old_dir" ] && [ -d "$new_dir" ] || exit 1
+                cmp -s "$WORK_DIR/before/telegram-recipients/${old_dir##*/}/last_daily_report" "$new_dir/last_daily_report" || exit 1
+                cmp -s "$WORK_DIR/before/telegram-recipients/${old_dir##*/}/last_monitor_alert" "$new_dir/last_monitor_alert" || exit 1
+                cmp -s "$LAST_DAILY_REPORT_FILE" "$(recipient_state_dir "${expected%%,*}")/last_daily_report" || exit 1
+                jq -es 'map(.chat) | contains(["-10042", "-10099", "42"])' "$WORK_DIR/requests" >/dev/null
+            ) || result=1
+        done
+    done
+    return "$result"
+}
+run_test 'Telegram group migration commits the configuration and compatibility markers together (2.2.2)' test_ntc222_migration_rolls_back_with_its_projection

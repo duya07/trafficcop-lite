@@ -1109,7 +1109,7 @@ write_config() {
         run_with_telegram_lock write_config
         return $?
     fi
-    local tmp_file="${CONFIG_FILE}.tmp.$$"
+    local tmp_file="${CONFIG_FILE}.tmp.$$" transaction status=0
     if ! {
         printf 'CONFIG_FORMAT=plain-v2\n'
         write_config_value "BOT_TOKEN" "$BOT_TOKEN"
@@ -1125,10 +1125,27 @@ write_config() {
         ntc_operation_log telegram-config failure
         return 1
     fi
-    chmod 600 "$tmp_file" 2>/dev/null || true
-    prepare_recipient_states || { rm -f "$tmp_file"; return 1; }
-    mv -f "$tmp_file" "$CONFIG_FILE" || { rm -f "$tmp_file"; ntc_operation_log telegram-config failure; return 1; }
-    prune_recipient_states && project_primary_recipient_state || return 1
+    if ! chmod 600 "$tmp_file" || ! transaction=$(mktemp -d "$WORK_DIR/.telegram-save.XXXXXX"); then
+        rm -f "$tmp_file"
+        ntc_operation_log telegram-config failure
+        return 1
+    fi
+    local -a markers=("${LAST_NOTIFICATION_FILE:-$WORK_DIR/last_traffic_notification}"
+        "${LAST_DAILY_REPORT_FILE:-$WORK_DIR/last_daily_report}"
+        "${MONITOR_ALERT_STATE_FILE:-$WORK_DIR/last_monitor_alert}")
+    if stage_telegram_recipient_states "$transaction" "${markers[@]}"; then
+        publish_telegram_config "$transaction" "$tmp_file" "${markers[@]}" || status=$?
+    else
+        status=1
+    fi
+    if [ "$status" -ne 2 ]; then
+        rm -rf -- "${transaction:?}" || ui_warn "临时通知文件未清理：$transaction。"
+    fi
+    if [ "$status" -ne 0 ]; then
+        rm -f "$tmp_file"
+        ntc_operation_log telegram-config failure
+        return 1
+    fi
     ntc_operation_log telegram-config success
 }
 
@@ -1316,6 +1333,108 @@ project_primary_recipient_state() {
             rm -f "$target" || return 1
         fi
     done
+}
+
+# 用私有副本完成接收者初始化、清理和旧版兼容标记的投影。
+stage_telegram_recipient_states() {
+    local stage="$1/staged" root="$WORK_DIR/telegram-recipients" i
+    shift
+    local -a markers=("$@") names=(last_traffic_notification last_daily_report last_monitor_alert)
+    mkdir -m 700 "$stage" || return 1
+    if [ -e "$root" ] || [ -L "$root" ]; then
+        [ -d "$root" ] && [ ! -L "$root" ] && [ -O "$root" ] || return 1
+        cp -a -- "$root" "$stage/" || return 1
+    fi
+    for i in "${!markers[@]}"; do
+        [ ! -L "${markers[i]}" ] || return 1
+        [ -e "${markers[i]}" ] || continue
+        [ -f "${markers[i]}" ] && cp -a -- "${markers[i]}" "$stage/${names[i]}" || return 1
+    done
+    local WORK_DIR="$stage"
+    local LAST_NOTIFICATION_FILE="$stage/last_traffic_notification"
+    local LAST_DAILY_REPORT_FILE="$stage/last_daily_report"
+    local MONITOR_ALERT_STATE_FILE="$stage/last_monitor_alert"
+    prepare_recipient_states && prune_recipient_states && project_primary_recipient_state
+}
+
+# 必须持有 TG 锁。保留仍在名单上的原目录，先发布状态，最后原子替换配置。
+publish_telegram_config() {
+    local transaction="$1" config_candidate="$2" root="$WORK_DIR/telegram-recipients"
+    local stage="$1/staged" target source mode i last=-1 failed=0 rollback_failed=0
+    shift 2
+    local -a markers=("$@") names=(last_traffic_notification last_daily_report last_monitor_alert)
+    local -a targets=() sources=() mode_paths=() modes=() published=()
+
+    if [ ! -d "$root" ]; then
+        targets+=("$root") sources+=("$stage/telegram-recipients")
+    else
+        # 既有接收者的内容没有改动，只同步 prepare 要求的目录权限。
+        for source in "$stage/telegram-recipients"/* "$stage/telegram-recipients/.initialized"; do
+            [ -e "$source" ] || continue
+            target="$root/${source##*/}"
+            if [ ! -e "$target" ]; then
+                targets+=("$target") sources+=("$source")
+            fi
+        done
+        for target in "$root"/*; do
+            [ -e "$target" ] || continue
+            if [ ! -e "$stage/telegram-recipients/${target##*/}" ]; then
+                targets+=("$target") sources+=('')
+            fi
+        done
+        for target in "$root" "$root"/*; do
+            if [ ! -d "$target" ] || [ ! -d "$stage/telegram-recipients${target#"$root"}" ]; then
+                continue
+            fi
+            mode=$(stat -c %a -- "$target") || return 1
+            [ "$mode" != 700 ] || continue
+            mode_paths+=("$target") modes+=("$mode")
+        done
+    fi
+    for i in "${!markers[@]}"; do
+        targets+=("${markers[i]}")
+        sources+=("$stage/${names[i]}")
+    done
+
+    local mode_count=0
+    for i in "${!mode_paths[@]}"; do
+        chmod 700 "${mode_paths[i]}" || { failed=1; break; }
+        mode_count=$((i + 1))
+    done
+    if [ "$failed" -eq 0 ]; then
+        for i in "${!targets[@]}"; do
+            last=$i target=${targets[i]} source=${sources[i]}
+            if [ -e "$target" ] && ! mv -T -- "$target" "$transaction/original.$i"; then
+                failed=1
+                break
+            fi
+            if [ -n "$source" ] && [ -e "$source" ]; then
+                mv -T -- "$source" "$target" || { failed=1; break; }
+                published[i]=1
+            fi
+        done
+    fi
+    if [ "$failed" -eq 0 ] && mv -fT -- "$config_candidate" "$CONFIG_FILE"; then
+        return 0
+    fi
+
+    for ((i=last; i>=0; i--)); do
+        target=${targets[i]}
+        if [ "${published[i]:-0}" -eq 1 ]; then
+            mv -T -- "$target" "${sources[i]}" || rollback_failed=1
+        fi
+        if [ -e "$transaction/original.$i" ]; then
+            mv -T -- "$transaction/original.$i" "$target" || rollback_failed=1
+        fi
+    done
+    for ((i=0; i<mode_count; i++)); do
+        chmod "${modes[i]}" "${mode_paths[i]}" || rollback_failed=1
+    done
+    if [ "$rollback_failed" -ne 0 ]; then
+        ui_err "通知状态未能完整还原，原文件保留在 $transaction。"
+        return 2
+    fi
+    return 1
 }
 
 # 在现有 TG 锁内分别绑定 ID 和三个状态路径，复用原来的预记/发送/回退函数。

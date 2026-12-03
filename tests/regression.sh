@@ -68,6 +68,10 @@ load_function() {
                 load_function "$1" chat_ids_label || return 1
                 ;;
             write_config|telegram_send_message|check_and_notify|check_monitor_health|run_cron_daily_report)
+                if [ "$2" = write_config ]; then
+                    load_function "$1" stage_telegram_recipient_states || return 1
+                    load_function "$1" publish_telegram_config || return 1
+                fi
                 for helper in normalize_chat_ids chat_ids_label recipient_state_dir seed_recipient_current_state \
                     prepare_recipient_states prune_recipient_states project_primary_recipient_state \
                     call_telegram_recipient for_each_telegram_recipient migrate_telegram_recipient \

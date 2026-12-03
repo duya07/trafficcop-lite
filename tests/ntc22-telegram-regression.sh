@@ -224,12 +224,12 @@ test_ntc22_recipient_seed_failure_is_not_published() {
     ntc22_tg_fixture || return 1
     sed -i 's/^CHAT_IDS=.*/CHAT_IDS=42/' "$CONFIG_FILE" || return 1
     ntc22_tg_cron || return 1
-    local destination
+    local destination fixture_dir="$WORK_DIR"
     destination=$(recipient_state_dir -10042) || return 1
     mv() {
         local last="${*: -1}"
-        if [[ "$last" == "$WORK_DIR"/telegram-recipients/*/last_traffic_notification ]] && [ ! -f "$WORK_DIR/seed-fault" ]; then
-            : > "$WORK_DIR/seed-fault"
+        if [[ "$last" == "$WORK_DIR"/telegram-recipients/*/last_traffic_notification ]] && [ ! -f "$fixture_dir/seed-fault" ]; then
+            : > "$fixture_dir/seed-fault"
             return 1
         fi
         command mv "$@"
@@ -377,3 +377,77 @@ test_ntc22_update_absent_delivery_state_and_cold_install() {
 run_test 'NTC update holds the Telegram lock before first recipient activation (2.2)' test_ntc22_update_takes_tg_lock_before_first_activation
 run_test 'NTC Telegram lock failure aborts update before downloads without recipients (2.2)' test_ntc22_update_tg_lock_failure_is_nonmutating_without_recipients
 run_test 'NTC delivery backup skips absent state and update keeps cold installs working (2.2)' test_ntc22_update_absent_delivery_state_and_cold_install
+
+# 真实 --recipients，分别故障在清除旧目录、准备兼容标记、发布标记与提交配置。
+test_ntc221_recipient_save_rolls_back() {
+    local failure work before old_dir old_key keep_dir keep_inode requested='-10042,@fixture_chan' result=0
+    local -a state=(config telegram-recipients last_traffic_notification last_daily_report last_monitor_alert)
+    for failure in prune projection publish config; do
+        (
+            ntc22_tg_fixture || exit 1
+            work="$WORK_DIR"
+            ntc22_tg_cron || exit 1
+            old_dir=$(recipient_state_dir 42) || exit 1
+            old_key=${old_dir##*/}
+            keep_dir=$(recipient_state_dir -10042) || exit 1
+            keep_inode=$(stat -c %i "$keep_dir") || exit 1
+            # 两位旧接收者和兼容标记各自保留不同的已送达记录。
+            printf '2026-11-24\n' > "$keep_dir/last_daily_report" || exit 1
+            printf '1795608000\n' > "$MONITOR_ALERT_STATE_FILE" || exit 1
+            chmod 600 "$MONITOR_ALERT_STATE_FILE" || exit 1
+            mkdir "$work/before" || exit 1
+            for before in "${state[@]}"; do cp -a -- "$work/$before" "$work/before/" || exit 1; done
+            : > "$work/sent"
+            rm() {
+                if [ "$failure" = prune ] && [[ "${*: -1}" == */telegram-recipients/"$old_key" ]] && [ ! -f "$work/fault" ]; then
+                    : > "$work/fault"
+                    return 1
+                fi
+                command rm "$@"
+            }
+            cp() {
+                if [ "$failure" = projection ] && [[ "${*: -1}" == */last_traffic_notification.tmp.* ]] && [ ! -f "$work/fault" ]; then
+                    : > "$work/fault"
+                    return 1
+                fi
+                command cp "$@"
+            }
+            mv() {
+                if [ ! -f "$work/fault" ]; then
+                    case "$failure:${*: -1}" in
+                        "publish:$work/last_daily_report"|"config:$CONFIG_FILE")
+                            : > "$work/fault"
+                            return 1
+                            ;;
+                    esac
+                fi
+                command mv "$@"
+            }
+            if main --recipients "$requested" > "$work/save-out" 2>&1; then
+                printf '%s fault reported a successful save\n' "$failure" >&2
+                exit 1
+            fi
+            if [ ! -f "$work/fault" ]; then
+                printf '%s fault was not reached\n' "$failure" >&2
+                exit 1
+            fi
+            for before in "${state[@]}"; do
+                if ! diff -qr "$work/before/$before" "$work/$before"; then
+                    printf '%s fault changed %s after a failed save\n' "$failure" "$before" >&2
+                    exit 1
+                fi
+                [ "$(stat -c %a "$work/before/$before")" = "$(stat -c %a "$work/$before")" ] || exit 1
+            done
+            [ ! -s "$work/sent" ] || exit 1
+            if compgen -G "$work/.telegram-save.*" >/dev/null; then exit 1; fi
+            main --recipients "$requested" > "$work/retry-out" 2>&1 || exit 1
+            grep -Fxq "CHAT_IDS=$requested" "$CONFIG_FILE" || exit 1
+            [ ! -e "$old_dir" ] || exit 1
+            [ -f "$(recipient_state_dir @fixture_chan)/last_traffic_notification" ] || exit 1
+            [ "$(stat -c %i "$keep_dir")" = "$keep_inode" ] || exit 1
+            cmp -s "$LAST_DAILY_REPORT_FILE" "$keep_dir/last_daily_report"
+        ) || result=1
+    done
+    return "$result"
+}
+run_test 'failed Telegram saves keep the configuration and delivery markers (2.2.1)' test_ntc221_recipient_save_rolls_back

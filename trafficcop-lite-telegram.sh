@@ -1485,7 +1485,7 @@ set_telegram_recipients() {
 
 # migrate_to_chat_id 仅替换当前发送目标；状态随该项搬迁，首项兼容字段同步。
 migrate_telegram_recipient() {
-    local old="$CHAT_ID" new="$1" id replacement='' old_dir new_dir tmp state_moved=false
+    local old="$CHAT_ID" new="$1" id replacement='' old_dir new_dir tmp moved_to='' retired=''
     local -a ids=()
     [[ "$new" =~ ^-?[0-9]+$ ]] && [ "$new" != "$old" ] || return 1
     IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
@@ -1508,16 +1508,33 @@ migrate_telegram_recipient() {
         rm -f "$tmp"
         return 1
     fi
-    if [ -d "$old_dir" ] && [ ! -e "$new_dir" ]; then
-        mv "$old_dir" "$new_dir" || { rm -f "$tmp"; return 1; }
-        state_moved=true
+    if [ -d "$old_dir" ]; then
+        moved_to="$new_dir"
+        if [ -e "$new_dir" ]; then
+            # 目标已有记录。先移出旧目录，配置写失败时仍可还原。
+            if ! retired=$(mktemp -d "$WORK_DIR/.telegram-migrate.XXXXXX"); then
+                rm -f "$tmp"
+                return 1
+            fi
+            moved_to="$retired/recipient"
+        fi
+        if ! mv -T -- "$old_dir" "$moved_to"; then
+            rm -f "$tmp"
+            [ -z "$retired" ] || rmdir -- "$retired"
+            return 1
+        fi
     fi
     if ! mv -f "$tmp" "$CONFIG_FILE"; then
-        if $state_moved; then
-            mv "$new_dir" "$old_dir" || return 1
-        fi
         rm -f "$tmp"
+        if [ -n "$moved_to" ] && ! mv -T -- "$moved_to" "$old_dir"; then
+            log_cron '群迁移失败，旧通知记录未能归位'
+            return 1
+        fi
+        [ -z "$retired" ] || rmdir -- "$retired"
         return 1
+    fi
+    if [ -n "$retired" ] && ! rm -rf -- "${retired:?}"; then
+        log_cron '群迁移已保存，旧通知记录的临时目录未清理'
     fi
     CHAT_IDS="$replacement" CHAT_ID="$new" TG_ACTIVE_RECIPIENT="$new"
     if [ -d "$new_dir" ]; then

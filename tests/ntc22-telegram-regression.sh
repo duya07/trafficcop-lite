@@ -265,10 +265,11 @@ test_ntc22_migration_failure_keeps_existing_destination_state() {
     ntc22_tg_fixture || return 1
     main --recipients '42,-10042,-10099' >/dev/null || return 1
     ntc22_tg_cron || return 1
-    local old_dir new_dir before
+    local old_dir new_dir before old_before
     old_dir=$(recipient_state_dir -10042) || return 1
     new_dir=$(recipient_state_dir -10099) || return 1
-    before=$(sha256sum "$new_dir/last_traffic_notification")
+    before=$(sha256sum "$new_dir/last_traffic_notification") || return 1
+    old_before=$(sha256sum "$old_dir/last_traffic_notification") || return 1
     touch "$WORK_DIR/migrate"
     mv() {
         if [[ "${*: -1}" == "$CONFIG_FILE" && " $* " == *'.migrate.'* ]]; then
@@ -284,6 +285,8 @@ test_ntc22_migration_failure_keeps_existing_destination_state() {
         return 1
     fi
     [ "$(sha256sum "$new_dir/last_traffic_notification")" = "$before" ] || return 1
+    [ "$(sha256sum "$old_dir/last_traffic_notification")" = "$old_before" ] || return 1
+    if compgen -G "$WORK_DIR/.telegram-migrate.*" >/dev/null; then return 1; fi
     grep -Fxq 'CHAT_IDS=42,-10042,-10099' "$CONFIG_FILE"
 }
 run_test 'NTC failed group migration leaves an existing destination intact (2.2)' test_ntc22_migration_failure_keeps_existing_destination_state
@@ -451,3 +454,38 @@ test_ntc221_recipient_save_rolls_back() {
     return "$result"
 }
 run_test 'failed Telegram saves keep the configuration and delivery markers (2.2.1)' test_ntc221_recipient_save_rolls_back
+
+test_ntc221_migrated_recipient_restarts_at_current_usage() {
+    local old_dir new_dir old_result=0 snapshot
+    ntc22_tg_fixture || return 1
+    main --recipients '42,-10042,-10099' >/dev/null || return 1
+    sed -i 's/^WARN_PERCENTS=.*/WARN_PERCENTS=80,90/' "$CONFIG_FILE" || return 1
+    ntc22_tg_cron || return 1
+    old_dir=$(recipient_state_dir -10042) || return 1
+    new_dir=$(recipient_state_dir -10099) || return 1
+    [ -f "$old_dir/last_traffic_notification" ] || return 1
+    snapshot=$(sha256sum "$new_dir/last_traffic_notification") || return 1
+    ntc22_tg_usage normal 460 || return 1
+    touch "$WORK_DIR/migrate" || return 1
+    main --test >/dev/null || return 1
+    [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = '42,-10099' ] || return 1
+    [ "$(sha256sum "$new_dir/last_traffic_notification")" = "$snapshot" ] || return 1
+    if [ -e "$old_dir" ]; then
+        printf 'migration to an existing recipient left the old delivery directory\n' >&2
+        old_result=1
+    fi
+    rm -f -- "${WORK_DIR:?}/migrate" || return 1
+    : > "$WORK_DIR/sent"
+    main --recipients '42,-10099,-10042' >/dev/null || return 1
+    if [ "$(ntc_kv "$old_dir/last_traffic_notification" WARN_SENT)" != 80,90 ]; then
+        printf 're-added old ID did not start at the current warning thresholds\n' >&2
+        old_result=1
+    fi
+    ntc22_tg_cron || return 1
+    if [ "$(ntc22_tg_sent_count -10042 流量预警)" != 0 ]; then
+        printf 're-added old ID replayed a warning it should skip\n' >&2
+        old_result=1
+    fi
+    return "$old_result"
+}
+run_test 'Telegram migration retires the old ID and re-add starts at current usage (2.2.1)' test_ntc221_migrated_recipient_restarts_at_current_usage

@@ -57,7 +57,8 @@ CONFIG
                 shift
             fi
         done
-        jq -nc --arg chat "$chat" --arg text "$text" '{chat:$chat,text:$text}' >> "$WORK_DIR/requests"
+        jq -nc --arg chat "$chat" --arg text "$text" --arg primary "$CHAT_ID" \
+            '{chat:$chat,text:$text,primary:$primary}' >> "$WORK_DIR/requests"
         if [ -f "$WORK_DIR/migrate" ] && [ "$chat" = -10042 ]; then
             printf '%s\n400' '{"ok":false,"parameters":{"migrate_to_chat_id":-10099}}'
         elif grep -Fxq -- "$chat" "$WORK_DIR/fail" 2>/dev/null; then
@@ -168,10 +169,16 @@ test_ntc22_recipients_legacy_migration_and_addition() {
 test_ntc22_recipients_group_migration_is_local() {
     ntc22_tg_fixture || return 1
     ntc22_tg_cron || return 1
+    : > "$WORK_DIR/requests"
     touch "$WORK_DIR/migrate"
     main --test >/dev/null || return 1
     [ "$(ntc_kv "$CONFIG_FILE" CHAT_IDS)" = '42,-10099' ] || return 1
     [ "$(ntc_kv "$CONFIG_FILE" CHAT_ID)" = 42 ] || return 1
+    if ! jq -es 'map(.chat) == ["42", "-10042", "-10099"] and last.primary == "42"' \
+            "$WORK_DIR/requests" >/dev/null; then
+        printf 'migration retry did not address the new chat while keeping the first CHAT_ID\n' >&2
+        return 1
+    fi
     [ "$(ntc22_tg_sent_count 42 测试消息)" = 1 ] || return 1
     [ "$(ntc22_tg_sent_count -10099 测试消息)" = 1 ] || return 1
     ntc22_tg_cron || return 1

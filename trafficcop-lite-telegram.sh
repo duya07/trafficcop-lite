@@ -1438,9 +1438,9 @@ publish_telegram_config() {
     return 1
 }
 
-# 在现有 TG 锁内分别绑定 ID 和三个状态路径，复用原来的预记/发送/回退函数。
+# 在现有 TG 锁内绑定投递目标和三个状态路径，CHAT_ID 保持配置首项。
 call_telegram_recipient() {
-    local CHAT_ID="$1" TG_ACTIVE_RECIPIENT="$1" dir="$2"
+    local TG_ACTIVE_RECIPIENT="$1"
     local LAST_NOTIFICATION_FILE="$2/last_traffic_notification"
     local LAST_DAILY_REPORT_FILE="$2/last_daily_report"
     local MONITOR_ALERT_STATE_FILE="$2/last_monitor_alert"
@@ -1486,7 +1486,7 @@ set_telegram_recipients() {
 
 # migrate_to_chat_id 仅替换当前发送目标；状态随该项搬迁，首项兼容字段同步。
 migrate_telegram_recipient() {
-    local old="$CHAT_ID" new="$1" id replacement='' old_dir new_dir tmp moved_to='' retired=''
+    local old="${TG_ACTIVE_RECIPIENT:-$CHAT_ID}" new="$1" id replacement='' old_dir new_dir tmp moved_to='' retired=''
     local -a ids=()
     [[ "$new" =~ ^-?[0-9]+$ ]] && [ "$new" != "$old" ] || return 1
     IFS=',' read -r -a ids <<< "${CHAT_IDS:-$CHAT_ID}"
@@ -1537,7 +1537,7 @@ migrate_telegram_recipient() {
     if [ -n "$retired" ] && ! rm -rf -- "${retired:?}"; then
         log_cron '群迁移已保存，旧通知记录的临时目录未清理'
     fi
-    CHAT_IDS="$replacement" CHAT_ID="$new" TG_ACTIVE_RECIPIENT="$new"
+    CHAT_IDS="$replacement" CHAT_ID="${replacement%%,*}" TG_ACTIVE_RECIPIENT="$new"
     if [ -d "$new_dir" ]; then
         LAST_NOTIFICATION_FILE="$new_dir/last_traffic_notification"
         LAST_DAILY_REPORT_FILE="$new_dir/last_daily_report"
@@ -1806,14 +1806,14 @@ telegram_send_message() {
         for_each_telegram_recipient telegram_send_message "$@"
         return $?
     fi
-    local message="$1"
+    local message="$1" destination="${TG_ACTIVE_RECIPIENT:-$CHAT_ID}"
     local response status=0 http_code body description
     local api_url curl_url migrated_id round_key=''
 
     TG_SEND_ERROR=""
     message="${message//%0A/$'\n'}"
     if [ -n "${TG_ACTIVE_RECIPIENT:-}" ] && declare -p TG_ROUND_DELIVERED >/dev/null 2>&1; then
-        round_key=$(printf '%s\n%s' "$CHAT_ID" "$message" | sha256sum) || return 1
+        round_key=$(printf '%s\n%s' "$destination" "$message" | sha256sum) || return 1
         round_key=${round_key%% *}
         [ -z "${TG_ROUND_DELIVERED[$round_key]:-}" ] || return 0
     fi
@@ -1823,7 +1823,7 @@ telegram_send_message() {
 
     response=$(printf 'url = "%s"\n' "$curl_url" | curl -sS --connect-timeout 10 --max-time 30 --config - -X POST \
         -w '\n%{http_code}' \
-        --data-urlencode "chat_id=$CHAT_ID" \
+        --data-urlencode "chat_id=$destination" \
         --data-urlencode "text=$message" 2>/dev/null) || status=$?
     if [ "$status" -ne 0 ]; then
         case "$status" in
@@ -1841,7 +1841,7 @@ telegram_send_message() {
     [ "$body" != "$response" ] || body=""
     if [ "$http_code" = 200 ] && printf '%s\n' "$body" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
         [ -z "$round_key" ] || TG_ROUND_DELIVERED[$round_key]=1
-        [ -z "${TG_ACTIVE_RECIPIENT:-}" ] || log_cron "接收者 $(ntc_mask "$CHAT_ID")：发送成功"
+        [ -z "${TG_ACTIVE_RECIPIENT:-}" ] || log_cron "接收者 $(ntc_mask "$destination")：发送成功"
         return 0
     fi
     # Telegram 升级群组时返回新 ID；至多迁移重试一次，不影响其他接收者。

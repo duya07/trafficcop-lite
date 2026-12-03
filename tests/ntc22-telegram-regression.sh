@@ -489,3 +489,41 @@ test_ntc221_migrated_recipient_restarts_at_current_usage() {
     return "$old_result"
 }
 run_test 'Telegram migration retires the old ID and re-add starts at current usage (2.2.1)' test_ntc221_migrated_recipient_restarts_at_current_usage
+
+test_ntc221_empty_recipient_list_falls_back_to_legacy_id() {
+    local variant before expected result=0
+    ntc22_tg_fixture || return 1
+    cp "$CONFIG_FILE" "$WORK_DIR/list-config" || return 1
+    for variant in missing empty multi invalid invalid-legacy; do
+        cp "$WORK_DIR/list-config" "$CONFIG_FILE" || return 1
+        case "$variant" in
+            missing) sed -i '/^CHAT_IDS=/d' "$CONFIG_FILE" ;;
+            empty) sed -i 's/^CHAT_IDS=.*/CHAT_IDS=/' "$CONFIG_FILE" ;;
+            multi) sed -i 's/^CHAT_IDS=.*/CHAT_IDS=-10042,@fixture_chan/' "$CONFIG_FILE" ;;
+            invalid) sed -i 's/^CHAT_IDS=.*/CHAT_IDS=broken!/' "$CONFIG_FILE" ;;
+            invalid-legacy) sed -i -e 's/^CHAT_IDS=.*/CHAT_IDS=/' -e 's/^CHAT_ID=.*/CHAT_ID=broken!/' "$CONFIG_FILE" ;;
+        esac || return 1
+        before=$(sha256sum "$CONFIG_FILE") || return 1
+        : > "$WORK_DIR/requests"
+        case "$variant" in
+            invalid|invalid-legacy)
+                if main --test >/dev/null 2>&1 || [ -s "$WORK_DIR/requests" ]; then
+                    printf 'invalid recipient configuration attempted delivery: %s\n' "$variant" >&2
+                    result=1
+                fi
+                ;;
+            *)
+                expected='["42"]'
+                if [ "$variant" = multi ]; then expected='["-10042","@fixture_chan"]'; fi
+                if ! main --test >/dev/null 2>&1 || ! jq -es --argjson expected "$expected" \
+                        'map(.chat) == $expected' "$WORK_DIR/requests" >/dev/null; then
+                    printf 'wrong Telegram destinations for %s CHAT_IDS\n' "$variant" >&2
+                    result=1
+                fi
+                ;;
+        esac
+        [ "$(sha256sum "$CONFIG_FILE")" = "$before" ] || return 1
+    done
+    return "$result"
+}
+run_test 'empty or missing CHAT_IDS still delivers to the old single ID (2.2.1)' test_ntc221_empty_recipient_list_falls_back_to_legacy_id

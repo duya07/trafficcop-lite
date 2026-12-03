@@ -1004,7 +1004,7 @@ decode_legacy_config_value() {
 # 2.0 新增可选项 WARN_PERCENTS（阈值预警档位）：旧配置没有该键时取默认 80,90；off 或空表示关闭；
 # 手工改坏时按默认值执行，原值放进 TG_WARN_INVALID 供菜单提示——档位写错不应连带停掉其他通知。
 read_config() {
-    local key raw_value value
+    local key raw_value value recipient_input
     local config_format="legacy"
     local warn_seen=false
 
@@ -1043,11 +1043,12 @@ read_config() {
         esac
     done < "$CONFIG_FILE"
 
-    if [ -z "${CHAT_IDS-${CHAT_ID:-}}" ]; then
+    recipient_input="${CHAT_IDS:-${CHAT_ID:-}}"
+    if [ -z "$recipient_input" ]; then
         TG_CONFIG_ERROR="配置不完整"
         return 1
     fi
-    if ! CHAT_IDS=$(normalize_chat_ids "${CHAT_IDS-${CHAT_ID:-}}"); then
+    if ! CHAT_IDS=$(normalize_chat_ids "$recipient_input"); then
         TG_CONFIG_ERROR="接收者列表无效（最多 10 个数字 ID 或 @频道名）"
         return 1
     fi

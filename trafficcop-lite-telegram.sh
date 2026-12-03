@@ -31,7 +31,8 @@ MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
 MONITOR_ALERT_INTERVAL="${MONITOR_ALERT_INTERVAL:-21600}"   # 同一异常最多每 6 小时提醒一次
 MONITOR_STALE_SECONDS="${MONITOR_STALE_SECONDS:-600}"       # 健康状态超过 10 分钟未更新视为监控未运行
 SCRIPT_VERSION="2.2.1"
-NOTIFY_CHANNELS=(wecom)
+NOTIFY_CHANNELS=(wecom feishu)
+NOTIFY_FIELDS=(ENABLED URL SECRET KEYWORD)
 
 # >>> ntc-common:ui >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/ui.sh 生成，请改源文件后运行该脚本，勿直接修改。
@@ -1847,7 +1848,7 @@ telegram_send_message() {
 # 独立渠道配置由调用者的局部关联数组接收，只读固定键，不执行配置内容。
 notify_field_allowed() {
     case "$1:$2" in
-        wecom:ENABLED|wecom:URL) return 0 ;;
+        wecom:ENABLED|wecom:URL|feishu:ENABLED|feishu:URL|feishu:SECRET|feishu:KEYWORD) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1908,7 +1909,10 @@ notify_channels_need_cron() {
 }
 
 notify_channel_label() {
-    case "$1" in wecom) printf '%s' 企业微信 ;; esac
+    case "$1" in
+        wecom) printf '%s' 企业微信 ;;
+        feishu) printf '%s' 飞书 ;;
+    esac
 }
 
 notify_print_channel() {
@@ -1924,6 +1928,8 @@ notify_print_channel() {
         if notify_channel_configured "$channel"; then status=已启用; fi
     fi
     ui_kv "$(notify_channel_label "$channel")" "$status · $masked"
+    if [ -n "${NOTIFY_VALUES[${prefix}_SECRET]:-}" ]; then ui_kv '签名密钥' '已设置'; fi
+    if [ -n "${NOTIFY_VALUES[${prefix}_KEYWORD]:-}" ]; then ui_kv '自定义关键词' '已设置'; fi
 }
 
 notify_status() {
@@ -1972,6 +1978,10 @@ notify_save_channel() {
         return 1
     fi
     for field in "${!NOTIFY_CHANGES[@]}"; do
+        if [[ "${NOTIFY_CHANGES[$field]}" == *[[:cntrl:]]* ]]; then
+            ui_err '渠道配置包含控制字符，未保存。'
+            return 1
+        fi
         NOTIFY_VALUES[${prefix}_$field]=${NOTIFY_CHANGES[$field]}
     done
     if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then
@@ -1982,7 +1992,8 @@ notify_save_channel() {
     candidate=$(mktemp "$WORK_DIR/.notify-channels.XXXXXX") || return 1
     if ! {
         for stored_channel in "${NOTIFY_CHANNELS[@]}"; do
-            for field in ENABLED URL; do
+            for field in "${NOTIFY_FIELDS[@]}"; do
+                notify_field_allowed "$stored_channel" "$field" || continue
                 name="${stored_channel^^}_$field"
                 if [[ -v NOTIFY_VALUES[$name] ]]; then printf '%s=%s\n' "$name" "${NOTIFY_VALUES[$name]}"; fi
             done
@@ -2015,7 +2026,7 @@ notify_save_channel() {
 }
 
 notify_change_channel() {
-    local channel="$1" option
+    local channel="$1" option field
     shift
     [ "$#" -gt 0 ] || return 2
     local -A NOTIFY_CHANGES=()
@@ -2024,10 +2035,12 @@ notify_change_channel() {
         case "$option" in
             --enable) NOTIFY_CHANGES[ENABLED]=true ;;
             --disable) NOTIFY_CHANGES[ENABLED]=false ;;
-            --url)
-                [ "${1:-}" = - ] || return 2
+            --url|--secret|--keyword)
+                field=${option#--}
+                field=${field^^}
+                notify_field_allowed "$channel" "$field" && [ "${1:-}" = - ] || return 2
                 shift
-                notify_read_input URL || return 2
+                notify_read_input "$field" || return 2
                 ;;
             *) return 2 ;;
         esac
@@ -2075,20 +2088,101 @@ notify_http_post() {
     NOTIFY_RESPONSE_BODY=${response%$'\n'*}
 }
 
+# stdin 只交给 sha256sum。摘要保持十六进制，避免在 Bash 变量里保存二进制 NUL。
+notify_sha256_hex() {
+    local digest
+    digest=$(sha256sum) || return 1
+    digest=${digest%% *}
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$digest"
+}
+
+notify_hex_bytes() {
+    local digest="$1" i
+    for ((i=0; i<${#digest}; i+=2)); do
+        printf '%b' "\\x${digest:i:2}"
+    done
+}
+
+notify_hmac_sha256() {
+    local LC_ALL=C key="$1" message="$2" hashed_key='' inner_pad='' outer_pad='' byte octet i inner outer
+    if [ "${#key}" -gt 64 ]; then
+        hashed_key=$(printf '%s' "$key" | notify_sha256_hex) || return 1
+    fi
+    for ((i=0; i<64; i++)); do
+        octet=0
+        if [ -n "$hashed_key" ]; then
+            byte=${hashed_key:i*2:2}
+            octet=$((16#${byte:-00}))
+        elif [ "$i" -lt "${#key}" ]; then
+            printf -v octet '%d' "'${key:i:1}"
+        fi
+        printf -v byte '\\x%02x' "$((octet ^ 0x36))"
+        inner_pad+=$byte
+        printf -v byte '\\x%02x' "$((octet ^ 0x5c))"
+        outer_pad+=$byte
+    done
+    inner=$({ printf '%b' "$inner_pad"; printf '%s' "$message"; } | notify_sha256_hex) || return 1
+    outer=$({ printf '%b' "$outer_pad"; notify_hex_bytes "$inner"; } | notify_sha256_hex) || return 1
+    notify_hex_bytes "$outer" | base64
+}
+
+notify_feishu_payload() {
+    local text="$1" secret="$2" timestamp='' signature=''
+    if [ -n "$secret" ]; then
+        timestamp=$(date +%s) && [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
+        signature=$(notify_hmac_sha256 "$timestamp"$'\n'"$secret" '') || return 1
+    fi
+    # 对实际序列化的 JSON 计数，标点转义和签名也占配额。jq 按字符截取，不切开 UTF-8。
+    printf '%s\0%s\0%s' "$text" "$timestamp" "$signature" | jq -cRs '
+        split("\u0000") as $parts |
+        def message($body):
+            {msg_type:"text",content:{text:$body}} +
+            (if $parts[1] == "" then {} else {timestamp:$parts[1],sign:$parts[2]} end);
+        def fits($body): message($body) | tojson | utf8bytelength <= 20000;
+        "…（已截断）" as $suffix |
+        def prefix_length($text; $low; $high):
+            if $low >= $high then $low
+            else (($low+$high+1)/2 | floor) as $mid |
+                if fits($text[:$mid] + $suffix) then prefix_length($text; $mid; $high)
+                else prefix_length($text; $low; $mid-1) end
+            end;
+        $parts[0] as $text |
+        if fits($text) then message($text)
+        else prefix_length($text; 0; ([($text|length), 20000]|min)) as $length |
+            message($text[:$length] + $suffix)
+        end'
+}
+
+notify_business_success() {
+    local check
+    case "$1" in
+        wecom) check='.[0].errcode == 0' ;;
+        feishu) check='.[0] | if has("code") then .code == 0 else .StatusCode == 0 end' ;;
+        *) return 1 ;;
+    esac
+    jq -es "length == 1 and ($check)" <<< "$NOTIFY_RESPONSE_BODY" >/dev/null 2>&1
+}
+
 send_notify_channel() {
-    local channel="$1" text="$5" prefix="${1^^}" url payload NOTIFY_RESPONSE_BODY
+    local channel="$1" text="$5" prefix="${1^^}" url payload keyword NOTIFY_RESPONSE_BODY
     NOTIFY_SEND_ERROR='配置不完整'
     notify_channel_configured "$channel" || return 1
     url=${NOTIFY_VALUES[${prefix}_URL]}
     text=${text//%0A/$'\n'}
+    keyword=${NOTIFY_VALUES[${prefix}_KEYWORD]:-}
+    [ -z "$keyword" ] || text="$keyword"$'\n'"$text"
     case "$channel" in
         wecom)
             payload=$(notify_truncate_utf8 "$text" 2048 | jq -Rsc '{msgtype:"text",text:{content:.}}') || return 1
             ;;
+        feishu)
+            payload=$(notify_feishu_payload "$text" "${NOTIFY_VALUES[${prefix}_SECRET]:-}") || return 1
+            ;;
         *) return 1 ;;
     esac
     if notify_http_post "$url" "$payload"; then
-        if jq -es 'length == 1 and .[0].errcode == 0' <<< "$NOTIFY_RESPONSE_BODY" >/dev/null 2>&1; then
+        if notify_business_success "$channel"; then
             log_cron "$(notify_channel_label "$channel")：发送成功"
             return 0
         fi
@@ -2177,8 +2271,17 @@ notify_test_channel() {
     ui_ok "$label 测试已发送。"
 }
 
+notify_menu_edit() {
+    local field="$2"
+    local -A NOTIFY_CHANGES=()
+    notify_read_input "$field" || return 1
+    [ -n "${NOTIFY_CHANGES[$field]}" ] || return 0
+    run_with_telegram_lock notify_save_channel "$1"
+}
+
 notify_channel_menu() {
-    local channel="$1" choice
+    local channel="$1" choice max=4
+    if notify_field_allowed "$channel" SECRET; then max=6; fi
     while true; do
         ui_title "$(notify_channel_label "$channel")"
         notify_status || true
@@ -2186,16 +2289,22 @@ notify_channel_menu() {
         ui_option 2 '启用自动通知'
         ui_option 3 '停用自动通知'
         ui_option 4 '发送测试消息'
+        if [ "$max" -eq 6 ]; then
+            ui_option 5 '设置签名密钥' '可选，回车保留'
+            ui_option 6 '设置关键词' '可选，回车保留'
+        fi
         ui_rule
         ui_option 0 '返回'
-        ui_prompt 4 choice || return 0
+        ui_prompt "$max" choice || return 0
+        choice=$(ntc_int "$(ntc_trim "$choice")" 0 "$max") || { ui_warn "请输入 0–$max。"; continue; }
         case "$choice" in
             0) return 0 ;;
-            1) notify_change_channel "$channel" --url - || true ;;
+            1) notify_menu_edit "$channel" URL || true ;;
             2) notify_change_channel "$channel" --enable || true ;;
             3) notify_change_channel "$channel" --disable || true ;;
             4) run_with_telegram_lock notify_test_channel "$channel" || true ;;
-            *) ui_warn '请输入 0–4。' ;;
+            5) notify_menu_edit "$channel" SECRET || true ;;
+            6) notify_menu_edit "$channel" KEYWORD || true ;;
         esac
         ui_pause
     done
@@ -2225,7 +2334,7 @@ notify_menu() {
 
 notify_usage() {
     printf '%s\n' '用法：ntc notify [status | test <渠道> | <渠道> [--url -] [--enable|--disable]]'
-    printf '%s\n' '渠道：wecom。地址从标准输入读取。'
+    printf '%s\n' '渠道：wecom、feishu。飞书另支持 --secret - 和 --keyword -。所有值按参数次序从标准输入读取。'
 }
 
 notify_command() {

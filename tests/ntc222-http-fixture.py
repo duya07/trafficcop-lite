@@ -12,7 +12,14 @@ class Handler(BaseHTTPRequestHandler):
             out.write(json.dumps({'path': self.path, 'headers': dict(self.headers),
                                   'body': data.decode(), 'size': len(data)}) + '\n')
         status, response = 200, b'{"errcode":0}'
-        if self.path.startswith('/rejected'):
+        if self.path.startswith('/feishu/'):
+            route = self.path.split('/')[2]
+            response = {
+                'accepted': b'{"code":0}', 'legacy': b'{"StatusCode":0}',
+                'rejected': b'{"code":9499,"msg":"synthetic-response-value"}',
+                'mixed': b'{"StatusCode":0,"code":9499}', 'quoted': b'{"code":"0"}',
+            }[route]
+        elif self.path.startswith('/rejected'):
             response = b'{"errcode":93000,"errmsg":"synthetic-response-value"}'
         elif self.path.startswith('/redirect'):
             status = 302

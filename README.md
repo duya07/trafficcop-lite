@@ -363,14 +363,17 @@ sudo ntc telegram test
 
 ### 其他通知渠道
 
-在「Telegram 通知 → 其他通知渠道」里配置企业微信群机器人。也可直接使用命令行：
+在「Telegram 通知 → 其他通知渠道」里配置企业微信群机器人和飞书自定义机器人。也可直接使用命令行：
 
 ```bash
 sudo ntc notify wecom --url - --enable  # 从标准输入读取一行 HTTPS 地址
+sudo ntc notify feishu --url - --secret - --keyword - --enable
 sudo ntc notify status                 # 脱敏查看配置和启用状态
 sudo ntc notify test wecom             # 只向指定渠道发送测试消息
 sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发送
 ```
+
+飞书的签名密钥和自定义关键词可选。示例依次从标准输入读取地址、密钥、关键词各一行。用空行可清除对应字段。配置关键词后会将其放在消息开头。飞书的 text 请求会在完整 JSON 编码后核对 20 KB 上限，签名字段也计入长度。
 
 地址从隐藏输入或标准输入读取。启用但未填地址时，状态页显示「配置不完整」，定时任务跳过该渠道。渠道可在 Telegram 未配置或已停用时独立工作。已有 Telegram 配置的日报时间、时区、预警档位和机器名同样用于其他渠道。
 

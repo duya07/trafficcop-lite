@@ -121,7 +121,7 @@ ntc222_notify_loopback_start() {
     curl() {
         local config rewritten
         config=$(command cat) || return 1
-        [[ "$*" != *127.0.0.1* && "$*" != *synthetic* ]] || return 95
+        [[ "$*" != *127.0.0.1* && "$*" != *synthetic* && "$*" != *testsecret* && "$*" != *AOc8oJ7* ]] || return 95
         # The product validates HTTPS. Only the fixture rewrites this one origin to local HTTP.
         [[ "$config" == 'url = "https://127.0.0.1:'"$NTC222_HTTP_PORT"'/'* ]] || return 95
         [ "$(grep -c '^url[[:space:]]*=' <<< "$config")" = 1 ] || return 95
@@ -230,3 +230,123 @@ test_ntc222_notify_update_and_uninstall_preserve_private_backups() {
 }
 
 run_test 'channel-only updates and uninstall preserve private notification backups' test_ntc222_notify_update_and_uninstall_preserve_private_backups
+
+test_ntc222_notify_hmac_vectors() {
+    local actual expected key message char size
+    ntc222_notify_fixture || return 1
+    actual=$(notify_hmac_sha256 $'1700000000\ntestsecret' '') || return 1
+    [ "$actual" = 'AOc8oJ7//5OlQlfWC3nRL0R+IkuzcD1FKcAyibRK9Q8=' ] || return 1
+    actual=$(notify_hmac_sha256 SECtestsecret $'1700000000000\nSECtestsecret') || return 1
+    [ "$actual" = '7LVwF0dAF3/+MRRulbpE4y72Ogzykc6bS2nG4I99T4s=' ] || return 1
+    for size in 0 64 65 193; do
+        printf -v key '%*s' "$size" ''
+        char=$'\xe6'
+        key=${key// /$char}
+        if [ "$size" = 193 ]; then key+=$'\nsynth\n'; fi
+        message=$'测试消息\n末尾换行\n'
+        expected=$(printf '%s\0%s' "$key" "$message" | python3 -I -c '
+import base64, hashlib, hmac, sys
+key, message = sys.stdin.buffer.read().split(b"\0", 1)
+print(base64.b64encode(hmac.digest(key, message, hashlib.sha256)).decode())
+') || return 1
+        actual=$(notify_hmac_sha256 "$key" "$message") || return 1
+        [ "$actual" = "$expected" ] || return 1
+    done
+}
+
+ntc222_notify_feishu_http_cases() {
+    local route output body controls
+    NTC22_EPOCH=1700000000
+    for route in accepted legacy rejected mixed quoted; do
+        printf '%s\n' "https://127.0.0.1:$NTC222_HTTP_PORT/feishu/$route/synthetic/url" testsecret '关键词' > "$WORK_DIR/feishu-input"
+        main --notify feishu --url - --secret - --keyword - < "$WORK_DIR/feishu-input" >/dev/null || return 1
+        if output=$(main --notify test feishu 2>&1); then
+            [[ "$route" == accepted || "$route" == legacy ]] || return 1
+        else
+            [[ "$route" != accepted && "$route" != legacy ]] || return 1
+        fi
+        [[ "$output" != *testsecret* && "$output" != *synthetic-response-value* ]] || return 1
+    done
+    output=$(main --notify status) || return 1
+    [[ "$output" == *飞书* && "$output" != *testsecret* && "$output" != *'/synthetic/url'* ]] || return 1
+    [ "$(wc -l < "$WORK_DIR/http-requests")" = 5 ] || return 1
+    jq -es 'all(.[]; .size <= 20000 and (.body | fromjson | .msg_type == "text" and
+        .timestamp == "1700000000" and .sign == "AOc8oJ7//5OlQlfWC3nRL0R+IkuzcD1FKcAyibRK9Q8=" and
+        (.content.text | startswith("关键词\n") and contains("测试消息"))))' "$WORK_DIR/http-requests" >/dev/null || return 1
+    printf -v body '%*s' 11000 ''
+    printf -v controls '%*s' 1100 ''
+    body=${body// /\"}
+    controls=${controls// /汉}
+    # Quotes double the serialized size. Mixed UTF-8 exercises the last code point.
+    main --notify feishu --url - <<< "https://127.0.0.1:$NTC222_HTTP_PORT/feishu/accepted" >/dev/null || return 1
+    sed -i "s/^MACHINE_NAME=.*/MACHINE_NAME=$body$controls/" "$CONFIG_FILE" || return 1
+    main --notify test feishu >/dev/null || return 1
+    jq -es 'last | .size <= 20000 and .size > 19990 and (.body | fromjson | .content.text |
+        (startswith("关键词\n") and endswith("…（已截断）") and (contains("�") | not)))' "$WORK_DIR/http-requests" >/dev/null || return 1
+    printf '\n\n' > "$WORK_DIR/feishu-input"
+    main --notify feishu --secret - --keyword - < "$WORK_DIR/feishu-input" >/dev/null || return 1
+    main --notify test feishu >/dev/null || return 1
+    jq -es 'last | .body | fromjson | (has("sign") or has("timestamp")) | not' "$WORK_DIR/http-requests" >/dev/null
+}
+
+test_ntc222_notify_feishu_over_loopback() {
+    local rc=0 NTC222_HTTP_PID='' NTC222_HTTP_PORT=''
+    ntc222_notify_fixture || return 1
+    if ntc222_notify_loopback_start; then
+        ntc222_notify_feishu_http_cases || rc=$?
+    else
+        rc=1
+    fi
+    if [ -n "$NTC222_HTTP_PID" ]; then
+        ntc222_notify_loopback_stop || rc=1
+    fi
+    return "$rc"
+}
+
+test_ntc222_notify_channels_retry_independently() {
+    local name event prior_count
+    ntc222_notify_fixture || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    ntc222_notify_configure_wecom || return 1
+    main --notify feishu --url - --enable <<< 'https://fixture.invalid/feishu' >/dev/null || return 1
+    curl() {
+        local request channel
+        request=$(command cat) || return 1
+        [[ "$*" != *fixture.invalid* ]] || return 95
+        case "$request" in
+            'url = "https://fixture.invalid/wecom'*) channel=wecom ;;
+            'url = "https://fixture.invalid/feishu'*) channel=feishu ;;
+            *) return 95 ;;
+        esac
+        printf '%s\n' "$request" >> "$WORK_DIR/requests-$channel"
+        if [ "$channel" = feishu ] && [ -e "$WORK_DIR/reject-feishu" ]; then
+            printf '%s\n200' '{"code":9499}'
+        else
+            printf '%s\n200' '{"errcode":0,"code":0}'
+        fi
+    }
+    ntc22_tg_cron || return 1
+    NTC22_EPOCH=$((NTC22_EPOCH + 86400))
+    ntc22_tg_usage limited 499
+    printf 'HEALTH=error\nREASON=synthetic-failure\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    : > "$WORK_DIR/reject-feishu"
+    ntc22_tg_cron || return 1
+    [ "$(ntc_kv "$WORK_DIR/notify-channel-state/wecom/last_traffic_notification" STATUS)" = 限速 ] || return 1
+    [ "$(ntc_kv "$WORK_DIR/notify-channel-state/feishu/last_traffic_notification" STATUS)" = 正常 ] || return 1
+    command rm -- "$WORK_DIR/reject-feishu" || return 1
+    ntc22_tg_cron || return 1
+    for event in 限速警告 '本期用量已达到 90%' 流量监控异常 每日流量报告; do
+        [ "$(grep -c "$event" "$WORK_DIR/requests-wecom")" = 1 ] || return 1
+        [ "$(grep -c "$event" "$WORK_DIR/requests-feishu")" = 2 ] || return 1
+    done
+    for name in wecom feishu; do
+        [ "$(ntc_kv "$WORK_DIR/notify-channel-state/$name/last_traffic_notification" STATUS)" = 限速 ] || return 1
+    done
+    prior_count=$(wc -l < "$WORK_DIR/requests-feishu")
+    ntc22_tg_cron || return 1
+    [ "$(wc -l < "$WORK_DIR/requests-feishu")" = "$prior_count" ]
+}
+
+run_test 'notification HMAC matches fixed Feishu and DingTalk vectors and binary long keys' test_ntc222_notify_hmac_vectors
+run_test 'Feishu loopback validates signature, strict platform codes and serialized byte limit' test_ntc222_notify_feishu_over_loopback
+run_test 'only the failing channel retries automatic notification events' test_ntc222_notify_channels_retry_independently

@@ -112,6 +112,14 @@ ntc21_lifecycle_worker() {
                 fi
             done
         fi
+        if [ "$action" = notify-rollback ] && [ ! -f "$work/notify-fault" ] &&
+            [ "${*: -1}" = "$WORK_DIR/trafficcop-lite-telegram.sh" ]; then
+            printf 'changed during failed publish\n' > "$WORK_DIR/notify_channels.conf"
+            printf 'changed during failed publish\n' > "$WORK_DIR/notify-channel-state/wecom/last_daily_report"
+            printf '1795608000\n' > "$WORK_DIR/notify-channel-state/wecom/last_monitor_alert"
+            : > "$work/notify-fault"
+            return 1
+        fi
         command mv "$@"
     }
     rm() {

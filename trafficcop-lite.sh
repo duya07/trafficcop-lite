@@ -1995,10 +1995,14 @@ install_from_entrypoint() {
 # Telegram 发送记录与配置一同备份；更新持 TG 锁，避免回滚覆盖已发送的新标记。
 backup_telegram_delivery_state() {
     local backup="$1/telegram-delivery-state" name
-    [ -d "$WORK_DIR/telegram-recipients" ] || return 0
-    [ ! -L "$WORK_DIR/telegram-recipients" ] || return 1
+    if [ ! -e "$WORK_DIR/telegram-recipients" ] && [ ! -L "$WORK_DIR/telegram-recipients" ] &&
+       [ ! -e "$WORK_DIR/notify_channels.conf" ] && [ ! -L "$WORK_DIR/notify_channels.conf" ] &&
+       [ ! -e "$WORK_DIR/notify-channel-state" ] && [ ! -L "$WORK_DIR/notify-channel-state" ]; then
+        return 0
+    fi
     mkdir -m 700 "$backup" || return 1
-    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert; do
+    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert \
+        notify_channels.conf notify-channel-state; do
         [ ! -L "$WORK_DIR/$name" ] || return 1
         if [ -e "$WORK_DIR/$name" ]; then
             cp -a "$WORK_DIR/$name" "$backup/$name" || return 1
@@ -2006,18 +2010,23 @@ backup_telegram_delivery_state() {
             : > "$backup/.absent-$name" || return 1
         fi
     done
-    printf '1\n' > "$backup/.complete" && chmod 600 "$backup/.complete"
+    printf '2\n' > "$backup/.complete" && chmod 600 "$backup/.complete"
 }
 
 restore_telegram_delivery_state() {
-    local backup="$1/telegram-delivery-state" name
+    local backup="$1/telegram-delivery-state" name snapshot_version
     [ -f "$backup/.complete" ] || return 0
-    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert; do
+    read -r snapshot_version < "$backup/.complete" || return 1
+    case "$snapshot_version" in 1|2) ;; *) return 1 ;; esac
+    for name in telegram-recipients tg_notifier_config.txt last_traffic_notification last_daily_report last_monitor_alert \
+        notify_channels.conf notify-channel-state; do
         if [ -e "$backup/$name" ]; then
             # name 来自固定白名单，绝对目标仅限已配置 WORK_DIR 的本项。
             rm -rf -- "${WORK_DIR:?}/${name:?}" && cp -a "$backup/$name" "$WORK_DIR/$name" || return 1
         elif [ -f "$backup/.absent-$name" ]; then
             rm -rf -- "${WORK_DIR:?}/${name:?}" || return 1
+        elif [ "$snapshot_version" = 1 ] && [[ "$name" == notify_* || "$name" == notify-* ]]; then
+            continue
         else
             return 1
         fi
@@ -3133,6 +3142,7 @@ TrafficCop Lite（NTC）v$SCRIPT_VERSION：按月/季/年统计整机流量，�
   logs [events|telegram|operations]   查看日志
   telegram test|report       发送测试消息 / 立即发送一次日报
   telegram recipients "ID1,ID2"  设置最多 10 个通知接收者
+  notify [status|test|渠道]     配置或检查其他通知渠道
   update [--mirror]          更新 NTC（--mirror 走国内镜像）
   uninstall                  卸载 NTC
   self-check [网卡]          只读检查 TC 状态
@@ -3162,7 +3172,7 @@ main() {
         # 已知子命令（含旧参数别名）。未知命令在要求 root、创建安装目录之前就报错退出 2。
         ''|version|--version|self-check|--self-check|--tc-self-check|logs|--logs|status|explain|--config|--install|\
         uninstall|--uninstall|--stop|--recover-tc|update|--update|check|config|pause|resume|enable|disable|\
-        grace|telegram) ;;
+        grace|telegram|notify) ;;
         *) usage_error "$@"; return 2 ;;
     esac
     check_root
@@ -3181,6 +3191,7 @@ main() {
             ;;
         status) shift; run_installed_component "$MONITOR_SCRIPT" --status "$@"; return $? ;;
         explain) shift; run_installed_component "$MONITOR_SCRIPT" --explain "$@"; return $? ;;
+        notify) shift; run_installed_component "$TELEGRAM_SCRIPT" --notify "$@"; return $? ;;
         --config) [ "$#" -eq 1 ] || { usage_error "$@"; return 2; }; run_installed_component "$MONITOR_SCRIPT" --config-show; return $? ;;
     esac
     ensure_work_dir

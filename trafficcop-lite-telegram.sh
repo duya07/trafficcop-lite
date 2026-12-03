@@ -31,6 +31,7 @@ MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
 MONITOR_ALERT_INTERVAL="${MONITOR_ALERT_INTERVAL:-21600}"   # 同一异常最多每 6 小时提醒一次
 MONITOR_STALE_SECONDS="${MONITOR_STALE_SECONDS:-600}"       # 健康状态超过 10 分钟未更新视为监控未运行
 SCRIPT_VERSION="2.2.1"
+NOTIFY_CHANNELS=(wecom)
 
 # >>> ntc-common:ui >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/ui.sh 生成，请改源文件后运行该脚本，勿直接修改。
@@ -1015,7 +1016,7 @@ read_config() {
         return 1
     fi
 
-    chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+    if [ "${1:-}" != --read-only ]; then chmod 600 "$CONFIG_FILE" 2>/dev/null || true; fi
 
     unset BOT_TOKEN CHAT_ID CHAT_IDS DAILY_REPORT_TIME REPORT_TIMEZONE MACHINE_NAME TG_DISABLED WARN_PERCENTS
     # 旧配置没有开关字段时保持原行为：自动通知默认开启。
@@ -1053,15 +1054,15 @@ read_config() {
         return 1
     fi
     CHAT_ID="${CHAT_IDS%%,*}"
-    REPORT_TIMEZONE="${REPORT_TIMEZONE:-Asia/Shanghai}"
+    REPORT_TIMEZONE="${REPORT_TIMEZONE:-$(notification_preference_default timezone)}"
     TG_DISABLED="${TG_DISABLED:-false}"
     if ! $warn_seen; then
-        WARN_PERCENTS="80,90"
+        WARN_PERCENTS=$(notification_preference_default warnings)
     elif [ -z "$WARN_PERCENTS" ] || [ "${WARN_PERCENTS,,}" = off ]; then
         WARN_PERCENTS="off"
     elif [[ ! "$WARN_PERCENTS" =~ ^[0-9]{1,2}(,[0-9]{1,2})*$ ]] || [[ ",$WARN_PERCENTS," =~ ,0{1,2}, ]]; then
         TG_WARN_INVALID="$WARN_PERCENTS"
-        WARN_PERCENTS="80,90"
+        WARN_PERCENTS=$(notification_preference_default warnings)
     fi
 
     # 检查必要的配置项是否都存在
@@ -1117,10 +1118,10 @@ write_config() {
         write_config_value "CHAT_ID" "$CHAT_ID"
         write_config_value "CHAT_IDS" "$CHAT_IDS"
         write_config_value "DAILY_REPORT_TIME" "$DAILY_REPORT_TIME"
-        write_config_value "REPORT_TIMEZONE" "${REPORT_TIMEZONE:-Asia/Shanghai}"
+        write_config_value "REPORT_TIMEZONE" "${REPORT_TIMEZONE:-$(notification_preference_default timezone)}"
         write_config_value "MACHINE_NAME" "$MACHINE_NAME"
         write_config_value "TG_DISABLED" "${TG_DISABLED:-false}"
-        write_config_value "WARN_PERCENTS" "${WARN_PERCENTS:-80,90}"
+        write_config_value "WARN_PERCENTS" "${WARN_PERCENTS:-$(notification_preference_default warnings)}"
     } > "$tmp_file"; then
         rm -f "$tmp_file"
         ntc_operation_log telegram-config failure
@@ -1560,7 +1561,7 @@ prompt_bot_settings() {
         fi
     done
 
-    default_name="${NEW_MACHINE_NAME:-${HOSTNAME:-}}"
+    default_name="${NEW_MACHINE_NAME:-$(notification_preference_default name)}"
     while true; do
         ui_read answer "机器名（显示在每条消息开头）" "$default_name" || return 1
         [ -z "$answer" ] || break
@@ -1573,8 +1574,8 @@ prompt_bot_settings() {
 prompt_report_schedule() {
     local answer hour minute
 
-    NEW_REPORT_TIME="${DAILY_REPORT_TIME:-08:00}"
-    NEW_REPORT_TIMEZONE="${REPORT_TIMEZONE:-Asia/Shanghai}"
+    NEW_REPORT_TIME="${DAILY_REPORT_TIME:-$(notification_preference_default time)}"
+    NEW_REPORT_TIMEZONE="${REPORT_TIMEZONE:-$(notification_preference_default timezone)}"
     while true; do
         ui_read answer "每日报告时间（24 小时制 HH:MM）" "$NEW_REPORT_TIME" || return 1
         if [[ "$answer" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
@@ -1607,7 +1608,7 @@ initial_config() {
         ui_warn "已取消，配置未保存。"
         return 1
     fi
-    WARN_PERCENTS="${WARN_PERCENTS:-80,90}"
+    WARN_PERCENTS="${WARN_PERCENTS:-$(notification_preference_default warnings)}"
     printf '\n'
     ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · 接收者 $(chat_ids_label "$NEW_CHAT_ID")"
     ui_kv "机器名" "$NEW_MACHINE_NAME"
@@ -1727,7 +1728,7 @@ edit_report_schedule() {
 
 # 菜单「阈值预警档位」：本期用量越过某一档时推送一次（每期每档一次）；输入 off 关闭。
 edit_warn_percents() {
-    local answer value current="${WARN_PERCENTS:-80,90}"
+    local answer value current="${WARN_PERCENTS:-$(notification_preference_default warnings)}"
 
     ui_title "阈值预警档位" "本期用量越过某档时推送一次，每期每档只发一次"
     ui_note "填 1–99 的整数，用逗号分隔，例如 80,90；填 off 关闭预警。"
@@ -1843,28 +1844,436 @@ telegram_send_message() {
     return 1
 }
 
+# 独立渠道配置由调用者的局部关联数组接收，只读固定键，不执行配置内容。
+notify_field_allowed() {
+    case "$1:$2" in
+        wecom:ENABLED|wecom:URL) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+read_notify_channels() {
+    local file="$WORK_DIR/notify_channels.conf" key value channel field
+    NOTIFY_VALUES=()
+    [ ! -L "$file" ] || return 1
+    [ -e "$file" ] || return 0
+    [ -f "$file" ] && [ -O "$file" ] && [ "$(stat -c %a -- "$file")" = 600 ] || return 1
+    while IFS= read -r value || [ -n "$value" ]; do
+        [[ "$value" == *=* ]] || continue
+        key=${value%%=*}
+        channel=${key%%_*}
+        field=${key#*_}
+        notify_field_allowed "${channel,,}" "$field" || continue
+        [ "$key" = "${channel^^}_$field" ] && [[ ! -v NOTIFY_VALUES[$key] ]] || return 1
+        NOTIFY_VALUES[$key]=${value#*=}
+    done < "$file"
+}
+
+# URL 必须是完整地址，凭据允许位于路径或查询参数；禁止 userinfo 和 curl 配置转义字符。
+notify_url_origin() {
+    local channel="$1" url="$2" scheme rest authority
+    [[ "$url" != *[[:space:][:cntrl:]]* && "$url" != *'"'* && "$url" != *\\* ]] || return 1
+    case "$channel:$url" in
+        *:https://*|webhook:http://*) ;;
+        *) return 1 ;;
+    esac
+    scheme=${url%%://*}
+    rest=${url#*://}
+    authority=${rest%%[/?#]*}
+    [[ -n "$authority" && "$authority" != *@* && "$authority" != *%* ]] || return 1
+    printf '%s://%s' "$scheme" "$authority"
+}
+
+notify_channel_configured() {
+    local channel="$1" prefix="${1^^}"
+    notify_url_origin "$channel" "${NOTIFY_VALUES[${prefix}_URL]:-}" >/dev/null
+}
+
+notify_channel_ready() {
+    local prefix="${1^^}"
+    [ "${NOTIFY_VALUES[${prefix}_ENABLED]:-false}" = true ] && notify_channel_configured "$1"
+}
+
+notify_any_ready() {
+    local channel
+    for channel in "${NOTIFY_CHANNELS[@]}"; do
+        if notify_channel_ready "$channel"; then return 0; fi
+    done
+    return 1
+}
+
+notify_channels_need_cron() {
+    local -A NOTIFY_VALUES=()
+    read_notify_channels && notify_any_ready
+}
+
+notify_channel_label() {
+    case "$1" in wecom) printf '%s' 企业微信 ;; esac
+}
+
+notify_print_channel() {
+    local channel="$1" prefix="${1^^}" origin url masked='未配置' status='已停用'
+    url=${NOTIFY_VALUES[${prefix}_URL]:-}
+    if origin=$(notify_url_origin "$channel" "$url"); then
+        masked="$origin/***"
+        # 只在凭据部分超过四个字符时展示末四位。尾部太短时遮住全值。
+        if [ "${#url}" -gt "$((${#origin} + 4))" ]; then masked+="${url: -4}"; fi
+    fi
+    if [ "${NOTIFY_VALUES[${prefix}_ENABLED]:-false}" = true ]; then
+        status=配置不完整
+        if notify_channel_configured "$channel"; then status=已启用; fi
+    fi
+    ui_kv "$(notify_channel_label "$channel")" "$status · $masked"
+}
+
+notify_status() {
+    local channel
+    local -A NOTIFY_VALUES=()
+    if ! read_notify_channels; then
+        ui_err '通知渠道配置无法读取，请确认文件归属与 0600 权限。'
+        return 1
+    fi
+    for channel in "${NOTIFY_CHANNELS[@]}"; do notify_print_channel "$channel"; done
+}
+
+notification_preference_default() {
+    case "$1" in
+        time) printf '08:00' ;;
+        timezone) printf 'Asia/Shanghai' ;;
+        warnings) printf '80,90' ;;
+        name) printf '%s' "${HOSTNAME:-NTC}" ;;
+    esac
+}
+
+notify_read_preferences() {
+    if read_config "$@"; then return 0; fi
+    DAILY_REPORT_TIME=$(notification_preference_default time)
+    REPORT_TIMEZONE=$(notification_preference_default timezone)
+    WARN_PERCENTS=$(notification_preference_default warnings)
+    MACHINE_NAME=$(notification_preference_default name)
+    MACHINE_NAME=${MACHINE_NAME%%.*}
+    return 1
+}
+
+notify_read_input() {
+    local field="$1" value=''
+    if [ -t 0 ]; then printf '%s（隐藏输入）: ' "$field" >&2; fi
+    if ! IFS= read -rs value && [ -z "$value" ]; then return 1; fi
+    if [ -t 0 ]; then printf '\n' >&2; fi
+    NOTIFY_CHANGES[$field]=$value
+}
+
+# 调用者已持通知锁。先保证新增通知有调度，再原子替换配置；停用后再删空闲调度。
+notify_save_channel() {
+    local channel="$1" prefix="${1^^}" field name candidate ready=false cron_state created_cron=false stored_channel
+    local -A NOTIFY_VALUES=()
+    if ! read_notify_channels; then
+        ui_err '通知渠道配置无法读取，未保存。'
+        return 1
+    fi
+    for field in "${!NOTIFY_CHANGES[@]}"; do
+        NOTIFY_VALUES[${prefix}_$field]=${NOTIFY_CHANGES[$field]}
+    done
+    if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then
+        ui_err '地址无效。该渠道需要 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+        return 1
+    fi
+    if notify_any_ready || (read_config --read-only && [ "$TG_DISABLED" = false ]); then ready=true; fi
+    candidate=$(mktemp "$WORK_DIR/.notify-channels.XXXXXX") || return 1
+    if ! {
+        for stored_channel in "${NOTIFY_CHANNELS[@]}"; do
+            for field in ENABLED URL; do
+                name="${stored_channel^^}_$field"
+                if [[ -v NOTIFY_VALUES[$name] ]]; then printf '%s=%s\n' "$name" "${NOTIFY_VALUES[$name]}"; fi
+            done
+        done
+    } > "$candidate"; then
+        rm -f -- "$candidate"
+        ui_err '写入通知渠道配置失败，未保存。'
+        return 1
+    fi
+    cron_state=$(telegram_cron_state)
+    if $ready && [ "$cron_state" != ok ]; then
+        if ! setup_cron; then
+            rm -f -- "$candidate"
+            ui_err '定时任务未就绪，通知渠道未保存。'
+            return 1
+        fi
+        [ "$cron_state" != missing ] || created_cron=true
+    fi
+    if ! mv -fT -- "$candidate" "$WORK_DIR/notify_channels.conf"; then
+        rm -f -- "$candidate"
+        if $created_cron; then remove_telegram_cron || true; fi
+        ui_err '通知渠道配置替换失败，未保存。'
+        return 1
+    fi
+    if ! $ready && [ "$cron_state" != missing ] && ! remove_telegram_cron; then
+        ui_warn '配置已保存，未能移除残留通知定时任务。'
+        return 1
+    fi
+    notify_print_channel "$channel"
+}
+
+notify_change_channel() {
+    local channel="$1" option
+    shift
+    [ "$#" -gt 0 ] || return 2
+    local -A NOTIFY_CHANGES=()
+    while [ "$#" -gt 0 ]; do
+        option=$1; shift
+        case "$option" in
+            --enable) NOTIFY_CHANGES[ENABLED]=true ;;
+            --disable) NOTIFY_CHANGES[ENABLED]=false ;;
+            --url)
+                [ "${1:-}" = - ] || return 2
+                shift
+                notify_read_input URL || return 2
+                ;;
+            *) return 2 ;;
+        esac
+    done
+    run_with_telegram_lock notify_save_channel "$channel"
+}
+
+# UTF-8 字节上限。若切点是延续字节，先退回该字符的开头，再添末尾提示。
+notify_truncate_utf8() {
+    local LC_ALL=C text="$1" limit="$2" suffix='…（已截断）' keep
+    if [ "${#text}" -le "$limit" ]; then printf '%s' "$text"; return 0; fi
+    keep=$((limit - ${#suffix}))
+    while [ "$keep" -gt 0 ] && [[ "${text:keep:1}" == [$'\x80'-$'\xbf'] ]]; do
+        keep=$((keep - 1))
+    done
+    printf '%s%s' "${text:0:keep}" "$suffix"
+}
+
+notify_curl_value() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '%s' "$value"
+}
+
+# 凭据和正文只走 stdin。服务器可能回显凭据，错误只返回固定分类。
+notify_http_post() {
+    local url="$1" payload="$2" response http_code
+    NOTIFY_RESPONSE_BODY=''
+    NOTIFY_SEND_ERROR=''
+    if ! response=$({
+        printf 'url = "%s"\n' "$(notify_curl_value "$url")"
+        printf 'header = "Content-Type: application/json"\n'
+        printf 'data-binary = "%s"\n' "$(notify_curl_value "$payload")"
+    } | curl -q --silent --show-error --globoff --proto '=https,http' --max-time 10 --max-filesize 65536 \
+        --config - --write-out '\n%{http_code}' 2>/dev/null); then
+        NOTIFY_SEND_ERROR='网络请求失败'
+        return 1
+    fi
+    http_code=${response##*$'\n'}
+    if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
+        NOTIFY_SEND_ERROR='HTTP 响应失败'
+        return 1
+    fi
+    NOTIFY_RESPONSE_BODY=${response%$'\n'*}
+}
+
+send_notify_channel() {
+    local channel="$1" text="$5" prefix="${1^^}" url payload NOTIFY_RESPONSE_BODY
+    NOTIFY_SEND_ERROR='配置不完整'
+    notify_channel_configured "$channel" || return 1
+    url=${NOTIFY_VALUES[${prefix}_URL]}
+    text=${text//%0A/$'\n'}
+    case "$channel" in
+        wecom)
+            payload=$(notify_truncate_utf8 "$text" 2048 | jq -Rsc '{msgtype:"text",text:{content:.}}') || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    if notify_http_post "$url" "$payload"; then
+        if jq -es 'length == 1 and .[0].errcode == 0' <<< "$NOTIFY_RESPONSE_BODY" >/dev/null 2>&1; then
+            log_cron "$(notify_channel_label "$channel")：发送成功"
+            return 0
+        fi
+        NOTIFY_SEND_ERROR='平台未确认发送成功'
+    fi
+    log_cron "$(notify_channel_label "$channel")：发送失败（$NOTIFY_SEND_ERROR）"
+    return 1
+}
+
+# 旧 Telegram 消息仍只把原始正文交给发送器。
+send_notification_event() {
+    if [ -n "${NTC_NOTIFY_CHANNEL:-}" ]; then
+        if send_notify_channel "$NTC_NOTIFY_CHANNEL" "$@"; then return 0; fi
+        TG_SEND_ERROR=$NOTIFY_SEND_ERROR
+        return 1
+    fi
+    telegram_send_message "$4"
+}
+
+notify_run_events() {
+    check_and_notify || debug_log '本轮有通知没有发出，下次运行重试'
+    check_monitor_health || debug_log '监控健康提醒没有完整发出'
+    run_cron_daily_report || debug_log '日报这一轮没有发出'
+    return 0
+}
+
+# 每个渠道绑定自己的状态路径。一处发送失败不推进该渠道的标记。
+notify_run_channel() {
+    local NTC_NOTIFY_CHANNEL="$1" root="$WORK_DIR/notify-channel-state" dir stage
+    local CHAT_IDS=''
+    dir="$root/$NTC_NOTIFY_CHANNEL"
+    [ ! -L "$root" ] && [ ! -L "$dir" ] || return 1
+    (umask 077; mkdir -p -- "$root") && [ -O "$root" ] && chmod 700 "$root" || return 1
+    if [ ! -d "$dir" ]; then
+        stage=$(mktemp -d "$root/.channel.XXXXXX") || return 1
+        if ! seed_recipient_current_state "$stage" || ! mv -T -- "$stage" "$dir"; then
+            rm -rf -- "$stage"
+            return 1
+        fi
+    fi
+    [ -O "$dir" ] && chmod 700 "$dir" || return 1
+    local LAST_NOTIFICATION_FILE="$dir/last_traffic_notification"
+    local LAST_DAILY_REPORT_FILE="$dir/last_daily_report"
+    local MONITOR_ALERT_STATE_FILE="$dir/last_monitor_alert"
+    notify_run_events
+}
+
+notify_cron() {
+    local channel telegram_configured=false channels_readable=true
+    local -A NOTIFY_VALUES=()
+    if ! read_notify_channels; then
+        log_cron '通知渠道配置无法读取，本轮跳过这些渠道。'
+        channels_readable=false
+    fi
+    if notify_read_preferences; then
+        telegram_configured=true
+        if [ "$TG_DISABLED" = false ]; then notify_run_events; fi
+    fi
+    if $channels_readable; then
+        for channel in "${NOTIFY_CHANNELS[@]}"; do
+            if notify_channel_ready "$channel"; then
+                notify_run_channel "$channel" || log_cron "$(notify_channel_label "$channel")：无法准备独立发送记录"
+            fi
+        done
+    fi
+    if ! $telegram_configured && [ ! -e "$WORK_DIR/notify_channels.conf" ] && $channels_readable; then
+        log_cron "Telegram 配置不可用（${TG_CONFIG_ERROR:-原因未知}），跳过本轮"
+        return 1
+    fi
+    return 0
+}
+
+notify_test_channel() {
+    local channel="$1" label
+    local -A NOTIFY_VALUES=()
+    label=$(notify_channel_label "$channel")
+    if ! read_notify_channels || ! notify_channel_configured "$channel"; then
+        ui_err "$label 的配置不完整，未发送。"
+        return 1
+    fi
+    notify_read_preferences --read-only || true
+    if ! send_notify_channel "$channel" test info '测试消息' "🔔 [$MACHINE_NAME]测试消息。收到这条消息，说明 NTC 通知可以正常推送。"; then
+        ui_err "$label 测试失败（$NOTIFY_SEND_ERROR）。"
+        return 1
+    fi
+    ui_ok "$label 测试已发送。"
+}
+
+notify_channel_menu() {
+    local channel="$1" choice
+    while true; do
+        ui_title "$(notify_channel_label "$channel")"
+        notify_status || true
+        ui_option 1 '设置地址' '隐藏输入'
+        ui_option 2 '启用自动通知'
+        ui_option 3 '停用自动通知'
+        ui_option 4 '发送测试消息'
+        ui_rule
+        ui_option 0 '返回'
+        ui_prompt 4 choice || return 0
+        case "$choice" in
+            0) return 0 ;;
+            1) notify_change_channel "$channel" --url - || true ;;
+            2) notify_change_channel "$channel" --enable || true ;;
+            3) notify_change_channel "$channel" --disable || true ;;
+            4) run_with_telegram_lock notify_test_channel "$channel" || true ;;
+            *) ui_warn '请输入 0–4。' ;;
+        esac
+        ui_pause
+    done
+}
+
+notify_menu() {
+    local channel choice count="${#NOTIFY_CHANNELS[@]}" index
+    while true; do
+        menu_clear
+        ui_title '其他通知渠道'
+        notify_status || true
+        for index in "${!NOTIFY_CHANNELS[@]}"; do
+            channel=${NOTIFY_CHANNELS[index]}
+            ui_option "$((index + 1))" "$(notify_channel_label "$channel")"
+        done
+        ui_rule
+        ui_option 0 '返回'
+        ui_prompt "$count" choice || return 0
+        if ! choice=$(ntc_int "$(ntc_trim "$choice")" 0 "$count"); then
+            ui_warn "请输入 0–$count。"
+            continue
+        fi
+        [ "$choice" != 0 ] || return 0
+        notify_channel_menu "${NOTIFY_CHANNELS[choice - 1]}"
+    done
+}
+
+notify_usage() {
+    printf '%s\n' '用法：ntc notify [status | test <渠道> | <渠道> [--url -] [--enable|--disable]]'
+    printf '%s\n' '渠道：wecom。地址从标准输入读取。'
+}
+
+notify_command() {
+    local status=0
+    case "$#:${1:-}" in
+        0:) check_runtime_dependencies interactive && notify_menu; return $? ;;
+        1:status) notify_status; return $? ;;
+        2:test)
+            if notify_field_allowed "$2" URL; then
+                check_runtime_dependencies cli && run_with_telegram_lock notify_test_channel "$2"
+                return $?
+            fi
+            ;;
+        *)
+            if notify_field_allowed "${1:-}" URL; then
+                check_runtime_dependencies cli || return 1
+                notify_change_channel "$@" || status=$?
+                [ "$status" -ne 2 ] || notify_usage >&2
+                return "$status"
+            fi
+            ;;
+    esac
+    notify_usage >&2
+    return 2
+}
+
 # 发送限速警告
 send_throttle_warning() {
     local message="⚠️ [${MACHINE_NAME}]限速警告：流量已达到限制，已启动 TC 模式限速。"
-    telegram_send_message "$message"
+    send_notification_event limit_applied warning "限速警告" "$message"
 }
 
 # 发送限速解除通知
 send_throttle_lifted() {
     local message="✅ [${MACHINE_NAME}]限速解除：流量已恢复正常，所有限制已清除。"
-    telegram_send_message "$message"
+    send_notification_event limit_lifted info "限速解除" "$message"
 }
 
 # 发送新周期开始通知
 send_new_cycle_notification() {
     local message="🔄 [${MACHINE_NAME}]新周期开始：新的流量统计周期已开始，之前的限速（如果有）已自动解除。"
-    telegram_send_message "$message"
+    send_notification_event new_cycle info "新周期开始" "$message"
 }
 
 # 发送关机警告
 send_shutdown_warning() {
     local message="🚨 [${MACHINE_NAME}]关机警告：流量已达到严重限制，系统已进入计划关机状态！"
-    telegram_send_message "$message"
+    send_notification_event shutdown_warning critical "关机警告" "$message"
 }
 
 # 测试消息正文：顺带说明当前的日报时间与预警档位，便于确认设置。
@@ -1873,8 +2282,8 @@ build_test_message() {
     if [ "${TG_DISABLED:-false}" = true ]; then
         printf '自动通知：已停用（限速、预警、日报都不会自动推送）\n'
     else
-        printf '每日报告：%s（%s）\n' "$DAILY_REPORT_TIME" "${REPORT_TIMEZONE:-Asia/Shanghai}"
-        printf '阈值预警：%s\n' "$(warn_percents_label "${WARN_PERCENTS:-80,90}")"
+        printf '每日报告：%s（%s）\n' "$DAILY_REPORT_TIME" "${REPORT_TIMEZONE:-$(notification_preference_default timezone)}"
+        printf '阈值预警：%s\n' "$(warn_percents_label "${WARN_PERCENTS:-$(notification_preference_default warnings)}")"
     fi
 }
 
@@ -2130,7 +2539,7 @@ send_status_notification() {
 # 同时越过多档只发最高的一档，其余一并记为已发；新周期（PERIOD_START 变化）重新计。
 # 中途新加的、低于已发最高档的档位只记录不补发；限额中途调大时，本期已发过的档位不再重复。
 check_threshold_warnings() {
-    local percent level top=0 previous_top=0 crossed="" previous_sent message
+    local percent level top=0 previous_top=0 crossed="" previous_sent message severity=warning
     local -a levels=()
 
     [ "${WARN_PERCENTS:-off}" != off ] || return 0
@@ -2164,7 +2573,8 @@ check_threshold_warnings() {
         log_cron "通知状态文件写入失败，本轮不发 ${top}% 预警（避免重复推送）"
         return 1
     fi
-    if telegram_send_message "$message"; then
+    [ "$top" -lt 90 ] || severity=critical
+    if send_notification_event quota_warning "$severity" "用量预警" "$message"; then
         log_cron "${top}% 用量预警发送成功（本期已用 ${percent}%）"
         return 0
     fi
@@ -2392,7 +2802,7 @@ sync_telegram_cron() {
     TG_CRON_NOTE=""
     TG_CRON_FIXED=false
     state=$(telegram_cron_state)
-    if [ "${TG_DISABLED:-false}" = true ]; then
+    if [ "${TG_DISABLED:-false}" = true ] && ! notify_channels_need_cron; then
         case "$state" in
             missing) ;;
             unreadable) TG_CRON_NOTE="读不出 root crontab，无法确认定时任务是否已清除。" ;;
@@ -2430,7 +2840,9 @@ enable_telegram_notifications() {
     TG_DISABLED=false
     if ! write_config; then
         TG_DISABLED=true
-        if remove_telegram_cron >/dev/null 2>&1; then
+        if notify_channels_need_cron; then
+            ui_err "自动通知启用失败，其他通知渠道的定时任务仍保留。"
+        elif remove_telegram_cron >/dev/null 2>&1; then
             ui_err "自动通知启用失败（无法写入 $CONFIG_FILE），已撤销刚建的定时任务，仍保持停用。"
         else
             ui_err "自动通知启用失败（无法写入 $CONFIG_FILE），刚建的定时任务也没能撤销；它运行时读到「停用」会自动跳过。"
@@ -2452,7 +2864,7 @@ disable_telegram_notifications() {
         ntc_operation_log telegram-disable failure
         return 1
     fi
-    if ! remove_telegram_cron; then
+    if ! notify_channels_need_cron && ! remove_telegram_cron; then
         ui_warn "已停用（配置已改），但定时任务没能删除；它运行时读到「停用」会自动跳过。"
         ntc_operation_log telegram-disable failure
         return 1
@@ -2501,7 +2913,7 @@ check_monitor_health() {
     fi
     if [ -z "$reason" ]; then
         if [ -s "$MONITOR_ALERT_STATE_FILE" ]; then
-            if telegram_send_message "✅ [${MACHINE_NAME}]监控已恢复正常。"; then
+            if send_notification_event monitor_recovered info "监控已恢复" "✅ [${MACHINE_NAME}]监控已恢复正常。"; then
                 rm -f "$MONITOR_ALERT_STATE_FILE"
                 log_cron "监控恢复通知发送成功"
             else
@@ -2529,7 +2941,7 @@ check_monitor_health() {
         log_cron "监控异常提醒状态写入失败，本轮不发送（避免重复推送）"
         return 1
     fi
-    if telegram_send_message "⚠️ [${MACHINE_NAME}]流量监控异常：${reason}%0A限速/关机判断可能未执行，请尽快检查。"; then
+    if send_notification_event monitor_error critical "流量监控异常" "⚠️ [${MACHINE_NAME}]流量监控异常：${reason}%0A限速/关机判断可能未执行，请尽快检查。"; then
         log_cron "监控异常提醒发送成功"
         return 0
     fi
@@ -2565,7 +2977,7 @@ daily_report() {
                 why="监控已 $((MONITOR_HEALTH_AGE / 60)) 分钟没有运行"
             fi
             log_cron "实时流量状态不可用（$why），发送状态不可用日报"
-            if telegram_send_message "📊 [${MACHINE_NAME}]每日流量报告"$'\n\n'"实时流量状态不可用：${why}"; then
+            if send_notification_event daily_report info "每日流量报告" "📊 [${MACHINE_NAME}]每日流量报告"$'\n\n'"实时流量状态不可用：${why}"; then
                 DAILY_REPORT_RESULT=unavailable_sent
                 return 0
             fi
@@ -2577,7 +2989,7 @@ daily_report() {
     fi
     now=$(date +%s)
     message=$(build_daily_report_message "$now")
-    if telegram_send_message "$message"; then
+    if send_notification_event daily_report info "每日流量报告" "$message"; then
         DAILY_REPORT_RESULT=sent
         return 0
     fi
@@ -2657,6 +3069,7 @@ NTC Telegram 通知 v$SCRIPT_VERSION
   --recipients "ID1,ID2"  设置接收者（最多 10 个，空格也可分隔）
   --test       发送一条测试消息
   --report     立即发送一次日报（不影响定时日报）
+  --notify     其他通知渠道（或使用 ntc notify）
   -cron        定时任务入口（每分钟运行一次，启用通知时自动安装）
   -h, --help   显示本帮助
 
@@ -2677,6 +3090,7 @@ telegram_menu_render() {
         fi
         printf '\n'
         ui_option 1 "开始设置" "Bot Token、Chat ID、机器名、日报时间"
+        ui_option 2 "其他通知渠道"
         ui_rule
         ui_option 0 "返回"
         return 0
@@ -2720,6 +3134,7 @@ telegram_menu_render() {
     else
         ui_option 6 "停用通知"
     fi
+    ui_option 7 "其他通知渠道"
     ui_rule
     ui_option 0 "返回"
 }
@@ -2731,7 +3146,7 @@ telegram_menu() {
 
     TG_CRON_NOTE=""
     TG_CRON_FIXED=false
-    if read_config; then
+    if read_config || notify_channels_need_cron; then
         sync_telegram_cron
     fi
     while true; do
@@ -2745,8 +3160,8 @@ telegram_menu() {
         fi
         menu_clear
         telegram_menu_render "$configured"
-        max=1
-        [ "$configured" != true ] || max=6
+        max=2
+        [ "$configured" != true ] || max=7
         if ! ui_prompt "$max" choice; then
             printf '\n'
             return 0
@@ -2759,6 +3174,7 @@ telegram_menu() {
         case "$configured:$n" in
             *:0) return 0 ;;
             false:1) initial_config || true ;;
+            false:2|true:7) notify_menu; continue ;;
             true:1) configure_bot || true ;;
             true:2) edit_report_schedule || true ;;
             true:3) edit_warn_percents || true ;;
@@ -2772,6 +3188,11 @@ telegram_menu() {
 
 # 入口。无参数：菜单；-cron：定时任务；--test / --report：发测试消息 / 立即发日报（不读标准输入）。
 main() {
+    if [ "${1:-}" = --notify ]; then
+        shift
+        notify_command "$@"
+        return $?
+    fi
     case "$#:${1:-}" in
         0:|1:-cron|1:--test|1:--report|2:--recipients) ;;
         1:-h|1:--help)
@@ -2795,18 +3216,8 @@ main() {
         -cron)
             check_runtime_dependencies cron || return 1
             check_running || return 1
-            if ! read_config; then
-                log_cron "Telegram 配置不可用（${TG_CONFIG_ERROR:-原因未知}），跳过本轮"
-                return 1
-            fi
-            if [ "${TG_DISABLED:-false}" = "true" ]; then
-                debug_log "Telegram 自动通知已停用，跳过本轮"
-                return 0
-            fi
-            check_and_notify || debug_log "本轮有通知没有发出，下次运行重试"
-            check_monitor_health || debug_log "监控健康提醒没有完整发出"
-            run_cron_daily_report || debug_log "日报这一轮没有发出"
-            return 0
+            notify_cron
+            return $?
             ;;
         --test|--report)
             check_runtime_dependencies cli || return 1
@@ -2831,8 +3242,9 @@ main() {
 # Sourcing only defines functions; no directory, log, trap or notification is initialized.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     # 只看帮助或参数不对时不建目录、不写日志（有效参数与 main 里的分支保持一致）。
-    case "$#:${1:-}" in
-        0:|1:-cron|1:--test|1:--report|2:--recipients)
+    case "$#:${1:-}:${2:-}" in
+        2:--notify:status) ;;
+        0::|1:-cron:|1:--test:|1:--report:|2:--recipients:*|*:--notify:*)
             umask 077
             mkdir -p "$WORK_DIR"
             chmod 700 "$WORK_DIR" 2>/dev/null || true

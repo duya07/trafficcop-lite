@@ -62,6 +62,27 @@ load_function() {
     fi
     if [[ "$1" == *trafficcop-lite-telegram.sh ]]; then
         case "$2" in
+            read_config|write_config|prompt_report_schedule|prompt_bot_settings|initial_config|edit_warn_percents|build_test_message)
+                load_function "$1" notification_preference_default || return 1
+                ;;
+        esac
+        case "$2" in
+            check_threshold_warnings|check_monitor_health|daily_report|send_throttle_warning|send_throttle_lifted|send_new_cycle_notification|send_shutdown_warning)
+                load_function "$1" send_notification_event || return 1
+                ;;
+            main|sync_telegram_cron|enable_telegram_notifications|disable_telegram_notifications|telegram_menu)
+                for helper in notify_channels_need_cron read_notify_channels notify_field_allowed notify_any_ready \
+                    notify_channel_ready notify_channel_configured notify_url_origin; do
+                    load_function "$1" "$helper" || return 1
+                done
+                if [ "$2" = main ]; then
+                    for helper in notify_cron notify_read_preferences notification_preference_default notify_run_events; do
+                        load_function "$1" "$helper" || return 1
+                    done
+                fi
+                ;;
+        esac
+        case "$2" in
             read_config) load_function "$1" normalize_chat_ids || return 1 ;;
             prompt_bot_settings|telegram_menu_render)
                 load_function "$1" normalize_chat_ids || return 1
@@ -5149,6 +5170,10 @@ test_main_cli_dispatch_and_exit_codes() {
     expect_dispatch "run $TELEGRAM_SCRIPT --test" telegram test || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --report" telegram report || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --recipients 42,-10042" telegram recipients '42,-10042' || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --notify status" notify status || return 1
+    ! grep -Fxq workdir "$work/events" || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --notify test wecom" notify test wecom || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --notify wecom --url - --enable" notify wecom --url - --enable || return 1
     expect_dispatch "bash $WORK_DIR/$TELEGRAM_SCRIPT" telegram || return 1
     expect_dispatch "update $UPDATE_PROXY_BASE" update --mirror || return 1
     expect_dispatch menu
@@ -5531,6 +5556,7 @@ tg20_notify_env() {
 test_tg20_cli_arguments() {
     local work rc mode started elapsed
     work=$(mktemp -d "$TEST_ROOT/tg20-cli.XXXXXX") || return 1
+    WORK_DIR="$work"
     grep -Fqx 'SCRIPT_VERSION="2.2.1"' "$TELEGRAM_SCRIPT" || return 1
     # 顶层变量不随 load_function 加载；用法里要显示版本号（set -u 下缺了它整段用法都打不出来）。
     SCRIPT_VERSION=2.2.1
@@ -5648,12 +5674,12 @@ test_tg20_menu_layout_no_color() {
     grep -Fq '读不出 root crontab' <<< "$out" || return 1
     tg20_lines_fit "$out" 78 || return 1
 
-    # 未配置：第一项引导设置，没有其他选项。
+    # 未配置：原第一项引导设置，其他渠道入口紧随其后。
     TG_CONFIG_ERROR='还没有配置'
     out=$(COLUMNS=80 telegram_menu_render false < /dev/null 2>/dev/null) || return 1
     grep -Fq 'Telegram 通知 · 未配置' <<< "$out" || return 1
     grep -Fq ' 1. 开始设置' <<< "$out" || return 1
-    ! grep -Fq ' 2. ' <<< "$out" || return 1
+    grep -Fq ' 2. 其他通知渠道' <<< "$out" || return 1
     grep -Fq ' 0. 返回' <<< "$out" || return 1
     tg20_lines_fit "$out" 78
 }
@@ -5665,6 +5691,7 @@ test_tg20_menu_loop_and_eof() {
     local work out
     work=$(mktemp -d "$TEST_ROOT/tg20-loop.XXXXXX") || return 1
     tg20_load telegram_menu telegram_menu_render warn_percents_label toggle_notifications || return 1
+    WORK_DIR="$work"
     BOT_TOKEN='123456:abcdefgh'
     CHAT_ID=42
     MACHINE_NAME=node
@@ -5690,8 +5717,8 @@ test_tg20_menu_loop_and_eof() {
     edit_report_schedule() { printf '%s\n' schedule >> "$work/calls"; }
     edit_warn_percents() { printf '%s\n' warn >> "$work/calls"; }
 
-    # 未配置：2 无效 → 提示；1 → 开始设置（之后是完整菜单）；0 → 返回。
-    out=$(printf '%s\n' 2 1 '' 0 | telegram_menu 2>&1) || return 1
+    # 未配置：3 无效 → 提示；1 → 开始设置（之后是完整菜单）；0 → 返回。
+    out=$(printf '%s\n' 3 1 '' 0 | telegram_menu 2>&1) || return 1
     grep -Fq '无效选择' <<< "$out" || return 1
     grep -Fxq initial "$work/calls" || return 1
     grep -Fq ' 6. 停用通知' <<< "$out" || return 1
@@ -7694,6 +7721,8 @@ source "$ROOT_DIR/tests/ntc21-explain-regression.sh"
 
 # shellcheck source=tests/ntc22-telegram-regression.sh disable=SC1091
 source "$ROOT_DIR/tests/ntc22-telegram-regression.sh"
+# shellcheck source=tests/ntc222-notify-regression.sh disable=SC1091
+source "$ROOT_DIR/tests/ntc222-notify-regression.sh"
 
 test_default_crontab_lock_unchanged() {
     local after

@@ -19,6 +19,11 @@ class Handler(BaseHTTPRequestHandler):
                 'rejected': b'{"code":9499,"msg":"synthetic-response-value"}',
                 'mixed': b'{"StatusCode":0,"code":9499}', 'quoted': b'{"code":"0"}',
             }[route]
+        elif self.path.startswith('/dingtalk/'):
+            route = self.path.split('/')[2].split('?')[0]
+            response = {'accepted': b'{"errcode":0}',
+                        'rejected': b'{"errcode":310000,"errmsg":"synthetic-response-value"}',
+                        'unknown': b'{"code":0}'}[route]
         elif self.path.startswith('/rejected'):
             response = b'{"errcode":93000,"errmsg":"synthetic-response-value"}'
         elif self.path.startswith('/redirect'):

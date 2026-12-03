@@ -121,7 +121,7 @@ ntc222_notify_loopback_start() {
     curl() {
         local config rewritten
         config=$(command cat) || return 1
-        [[ "$*" != *127.0.0.1* && "$*" != *synthetic* && "$*" != *testsecret* && "$*" != *AOc8oJ7* ]] || return 95
+        [[ "$*" != *127.0.0.1* && "$*" != *synthetic* && "$*" != *testsecret* && "$*" != *AOc8oJ7* && "$*" != *7LVwF0dAF3* ]] || return 95
         # The product validates HTTPS. Only the fixture rewrites this one origin to local HTTP.
         [[ "$config" == 'url = "https://127.0.0.1:'"$NTC222_HTTP_PORT"'/'* ]] || return 95
         [ "$(grep -c '^url[[:space:]]*=' <<< "$config")" = 1 ] || return 95
@@ -255,7 +255,7 @@ print(base64.b64encode(hmac.digest(key, message, hashlib.sha256)).decode())
 }
 
 ntc222_notify_feishu_http_cases() {
-    local route output body controls
+    local route output body
     NTC22_EPOCH=1700000000
     for route in accepted legacy rejected mixed quoted; do
         printf '%s\n' "https://127.0.0.1:$NTC222_HTTP_PORT/feishu/$route/synthetic/url" testsecret '关键词' > "$WORK_DIR/feishu-input"
@@ -273,13 +273,11 @@ ntc222_notify_feishu_http_cases() {
     jq -es 'all(.[]; .size <= 20000 and (.body | fromjson | .msg_type == "text" and
         .timestamp == "1700000000" and .sign == "AOc8oJ7//5OlQlfWC3nRL0R+IkuzcD1FKcAyibRK9Q8=" and
         (.content.text | startswith("关键词\n") and contains("测试消息"))))' "$WORK_DIR/http-requests" >/dev/null || return 1
-    printf -v body '%*s' 11000 ''
-    printf -v controls '%*s' 1100 ''
-    body=${body// /\"}
-    controls=${controls// /汉}
+    printf -v body '%*s' 10100 ''
+    body=${body// /汉\"}
     # Quotes double the serialized size. Mixed UTF-8 exercises the last code point.
     main --notify feishu --url - <<< "https://127.0.0.1:$NTC222_HTTP_PORT/feishu/accepted" >/dev/null || return 1
-    sed -i "s/^MACHINE_NAME=.*/MACHINE_NAME=$body$controls/" "$CONFIG_FILE" || return 1
+    sed -i "s/^MACHINE_NAME=.*/MACHINE_NAME=$body/" "$CONFIG_FILE" || return 1
     main --notify test feishu >/dev/null || return 1
     jq -es 'last | .size <= 20000 and .size > 19990 and (.body | fromjson | .content.text |
         (startswith("关键词\n") and endswith("…（已截断）") and (contains("�") | not)))' "$WORK_DIR/http-requests" >/dev/null || return 1
@@ -350,3 +348,51 @@ test_ntc222_notify_channels_retry_independently() {
 run_test 'notification HMAC matches fixed Feishu and DingTalk vectors and binary long keys' test_ntc222_notify_hmac_vectors
 run_test 'Feishu loopback validates signature, strict platform codes and serialized byte limit' test_ntc222_notify_feishu_over_loopback
 run_test 'only the failing channel retries automatic notification events' test_ntc222_notify_channels_retry_independently
+
+ntc222_notify_dingtalk_http_cases() {
+    local route output expected body
+    NTC22_EPOCH=1700000000
+    for route in accepted rejected unknown; do
+        printf '%s\n' "https://127.0.0.1:$NTC222_HTTP_PORT/dingtalk/$route?access_token=synthetic-ding&existing=value%2Bmore#fixture-fragment" \
+            SECtestsecret '钉钉关键词' > "$WORK_DIR/dingtalk-input"
+        main --notify dingtalk --url - --secret - --keyword - < "$WORK_DIR/dingtalk-input" >/dev/null || return 1
+        if output=$(main --notify test dingtalk 2>&1); then
+            [ "$route" = accepted ] || return 1
+        else
+            [ "$route" != accepted ] || return 1
+        fi
+        [[ "$output" != *SECtestsecret* && "$output" != *synthetic-response-value* && "$output" != *synthetic-ding* ]] || return 1
+    done
+    expected='/dingtalk/accepted?access_token=synthetic-ding&existing=value%2Bmore&timestamp=1700000000000&sign=7LVwF0dAF3%2F%2BMRRulbpE4y72Ogzykc6bS2nG4I99T4s%3D'
+    jq -es --arg path "$expected" 'length == 3 and first.path == $path and
+        all(.[]; .size <= 20000 and (.body | fromjson | .msgtype == "text" and (has("sign") | not) and
+        (.text.content | startswith("钉钉关键词\n") and contains("测试消息"))))' "$WORK_DIR/http-requests" >/dev/null || return 1
+    # 无查询参数的 URL 应用问号。关键词和密钥可各自清空。
+    main --notify dingtalk --url - <<< "https://127.0.0.1:$NTC222_HTTP_PORT/dingtalk/accepted" >/dev/null || return 1
+    main --notify test dingtalk >/dev/null || return 1
+    jq -es 'last.path | startswith("/dingtalk/accepted?timestamp=1700000000000&sign=")' "$WORK_DIR/http-requests" >/dev/null || return 1
+    printf '\n\n' > "$WORK_DIR/dingtalk-input"
+    main --notify dingtalk --secret - --keyword - < "$WORK_DIR/dingtalk-input" >/dev/null || return 1
+    printf -v body '%*s' 10100 ''
+    body=${body// /汉\"}
+    sed -i "s/^MACHINE_NAME=.*/MACHINE_NAME=$body/" "$CONFIG_FILE" || return 1
+    main --notify test dingtalk >/dev/null || return 1
+    jq -es 'last | .path == "/dingtalk/accepted" and .size <= 20000 and .size > 19990 and
+        (.body | fromjson | .text.content | (endswith("…（已截断）") and (contains("�") | not)))' "$WORK_DIR/http-requests" >/dev/null
+}
+
+test_ntc222_notify_dingtalk_over_loopback() {
+    local rc=0 NTC222_HTTP_PID='' NTC222_HTTP_PORT=''
+    ntc222_notify_fixture || return 1
+    if ntc222_notify_loopback_start; then
+        ntc222_notify_dingtalk_http_cases || rc=$?
+    else
+        rc=1
+    fi
+    if [ -n "$NTC222_HTTP_PID" ]; then
+        ntc222_notify_loopback_stop || rc=1
+    fi
+    return "$rc"
+}
+
+run_test 'DingTalk loopback validates millisecond URL signature, keywords and length' test_ntc222_notify_dingtalk_over_loopback

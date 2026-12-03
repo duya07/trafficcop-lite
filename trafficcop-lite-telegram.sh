@@ -31,7 +31,7 @@ MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
 MONITOR_ALERT_INTERVAL="${MONITOR_ALERT_INTERVAL:-21600}"   # 同一异常最多每 6 小时提醒一次
 MONITOR_STALE_SECONDS="${MONITOR_STALE_SECONDS:-600}"       # 健康状态超过 10 分钟未更新视为监控未运行
 SCRIPT_VERSION="2.2.1"
-NOTIFY_CHANNELS=(wecom feishu)
+NOTIFY_CHANNELS=(wecom feishu dingtalk)
 NOTIFY_FIELDS=(ENABLED URL SECRET KEYWORD)
 
 # >>> ntc-common:ui >>>
@@ -1848,7 +1848,8 @@ telegram_send_message() {
 # 独立渠道配置由调用者的局部关联数组接收，只读固定键，不执行配置内容。
 notify_field_allowed() {
     case "$1:$2" in
-        wecom:ENABLED|wecom:URL|feishu:ENABLED|feishu:URL|feishu:SECRET|feishu:KEYWORD) return 0 ;;
+        wecom:ENABLED|wecom:URL|feishu:ENABLED|feishu:URL|feishu:SECRET|feishu:KEYWORD|\
+        dingtalk:ENABLED|dingtalk:URL|dingtalk:SECRET|dingtalk:KEYWORD) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1912,6 +1913,7 @@ notify_channel_label() {
     case "$1" in
         wecom) printf '%s' 企业微信 ;;
         feishu) printf '%s' 飞书 ;;
+        dingtalk) printf '%s' 钉钉 ;;
     esac
 }
 
@@ -2133,12 +2135,19 @@ notify_feishu_payload() {
         timestamp=$(date +%s) && [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
         signature=$(notify_hmac_sha256 "$timestamp"$'\n'"$secret" '') || return 1
     fi
-    # 对实际序列化的 JSON 计数，标点转义和签名也占配额。jq 按字符截取，不切开 UTF-8。
-    printf '%s\0%s\0%s' "$text" "$timestamp" "$signature" | jq -cRs '
-        split("\u0000") as $parts |
+    notify_robot_text_payload feishu "$text" "$timestamp" "$signature"
+}
+
+# 整体读取 UTF-8，再按字符截取。完整 JSON 的限额也包含转义和签名。
+notify_robot_text_payload() {
+    local channel="$1" text="$2" timestamp="${3:-}" signature="${4:-}"
+    printf '%s\0%s\0%s' "$text" "$timestamp" "$signature" | jq -nc --arg channel "$channel" --rawfile input /dev/stdin '
+        ($input | split("\u0000")) as $parts |
         def message($body):
-            {msg_type:"text",content:{text:$body}} +
-            (if $parts[1] == "" then {} else {timestamp:$parts[1],sign:$parts[2]} end);
+            if $channel == "feishu" then
+                {msg_type:"text",content:{text:$body}} +
+                (if $parts[1] == "" then {} else {timestamp:$parts[1],sign:$parts[2]} end)
+            else {msgtype:"text",text:{content:$body}} end;
         def fits($body): message($body) | tojson | utf8bytelength <= 20000;
         "…（已截断）" as $suffix |
         def prefix_length($text; $low; $high):
@@ -2154,10 +2163,25 @@ notify_feishu_payload() {
         end'
 }
 
+notify_dingtalk_url() {
+    local url="$1" secret="$2" timestamp signature separator
+    if [ -z "$secret" ]; then printf '%s' "$url"; return 0; fi
+    timestamp=$(date +%s%3N) && [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
+    signature=$(notify_hmac_sha256 "$secret" "$timestamp"$'\n'"$secret") || return 1
+    signature=$(printf '%s' "$signature" | jq -Rr @uri) || return 1
+    url=${url%%#*}
+    case "$url" in
+        *\?|*\&) separator='' ;;
+        *\?*) separator='&' ;;
+        *) separator='?' ;;
+    esac
+    printf '%s%stimestamp=%s&sign=%s' "$url" "$separator" "$timestamp" "$signature"
+}
+
 notify_business_success() {
     local check
     case "$1" in
-        wecom) check='.[0].errcode == 0' ;;
+        wecom|dingtalk) check='.[0].errcode == 0' ;;
         feishu) check='.[0] | if has("code") then .code == 0 else .StatusCode == 0 end' ;;
         *) return 1 ;;
     esac
@@ -2178,6 +2202,10 @@ send_notify_channel() {
             ;;
         feishu)
             payload=$(notify_feishu_payload "$text" "${NOTIFY_VALUES[${prefix}_SECRET]:-}") || return 1
+            ;;
+        dingtalk)
+            url=$(notify_dingtalk_url "$url" "${NOTIFY_VALUES[${prefix}_SECRET]:-}") || return 1
+            payload=$(notify_robot_text_payload dingtalk "$text") || return 1
             ;;
         *) return 1 ;;
     esac
@@ -2334,7 +2362,7 @@ notify_menu() {
 
 notify_usage() {
     printf '%s\n' '用法：ntc notify [status | test <渠道> | <渠道> [--url -] [--enable|--disable]]'
-    printf '%s\n' '渠道：wecom、feishu。飞书另支持 --secret - 和 --keyword -。所有值按参数次序从标准输入读取。'
+    printf '%s\n' '渠道：wecom、feishu、dingtalk。飞书和钉钉支持 --secret - 和 --keyword -。所有值按参数次序从标准输入读取。'
 }
 
 notify_command() {

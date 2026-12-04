@@ -3,7 +3,7 @@
 # TrafficCop Lite - 独立版流量监控管理器
 # 基于 ypq123456789/TrafficCop 的流量监控、Telegram 通知与机器限速功能整理。
 
-SCRIPT_VERSION="2.2.2"
+SCRIPT_VERSION="2.2.3"
 LAST_UPDATE="2026-12-03"
 
 WORK_DIR="/etc/trafficcop-lite"

@@ -2117,17 +2117,24 @@ notify_curl_value() {
 
 # 凭据和正文只走 stdin。服务器可能回显凭据，错误只返回固定分类。
 notify_http_post() {
-    local url="$1" payload="$2" header="${3:-}" response http_code
+    local url="$1" payload="$2" header="${3:-}" response http_code curl_status=0
     NOTIFY_RESPONSE_BODY=''
     NOTIFY_SEND_ERROR=''
-    if ! response=$({
+    response=$({
         printf 'url = "%s"\n' "$(notify_curl_value "$url")"
         printf 'header = "Content-Type: application/json"\n'
         if [ -n "$header" ]; then printf 'header = "%s"\n' "$(notify_curl_value "$header")"; fi
         printf 'data-binary = "%s"\n' "$(notify_curl_value "$payload")"
-    } | curl -q --silent --show-error --globoff --proto '=https,http' --max-time 10 --max-filesize 65536 \
-        --config - --write-out '\n%{http_code}' 2>/dev/null); then
-        NOTIFY_SEND_ERROR='网络请求失败'
+    } | curl -q --silent --show-error --globoff --proto '=https,http' \
+        --connect-timeout 5 --max-time 10 --max-filesize 65536 \
+        --config - --write-out '\n%{http_code}' 2>/dev/null) || curl_status=$?
+    if [ "$curl_status" -ne 0 ]; then
+        case "$curl_status" in
+            6) NOTIFY_SEND_ERROR='DNS 解析失败' ;;
+            7) NOTIFY_SEND_ERROR='连接失败' ;;
+            28) NOTIFY_SEND_ERROR='请求超时' ;;
+            *) NOTIFY_SEND_ERROR='网络请求失败' ;;
+        esac
         return 1
     fi
     http_code=${response##*$'\n'}

@@ -862,3 +862,84 @@ test_ntc223_notify_saves_unknown_lines_unchanged() {
 }
 
 run_test 'notification CLI and menu preserve unknown configuration lines byte for byte' test_ntc223_notify_saves_unknown_lines_unchanged
+
+test_ntc223_notify_distinguishes_network_failures() {
+    local scenario reason output status fixture_curl_status=0 failed=0
+    ntc222_notify_fixture || return 1
+    sed -i 's/^TG_DISABLED=false/TG_DISABLED=true/' "$CONFIG_FILE" || return 1
+    main --notify webhook --url - --header - --enable <<< $'http://fixture.invalid/webhook?token=synthetic-timeout-url\nX-Audit: synthetic-timeout-header' >/dev/null || return 1
+    curl() {
+        local config options="$*"
+        config=$(command cat) || return 95
+        [[ "$options" != *synthetic-timeout-* && "$options" != *synthetic-token* ]] || return 95
+        case "$config" in
+            'url = "http://fixture.invalid/webhook?token=synthetic-timeout-url"'$'\n'*)
+                [[ "$config" == *'header = "X-Audit: synthetic-timeout-header"'* ]] || return 95
+                printf '%s\n' "${options%% --config *}" >> "$WORK_DIR/webhook-curl-options"
+                if [ "$fixture_curl_status" -ne 0 ]; then
+                    printf '%s\n' 'synthetic-timeout-response'
+                    printf '%s\n' 'synthetic-timeout-stderr' >&2
+                    return "$fixture_curl_status"
+                fi
+                printf '\n204'
+                ;;
+            'url = "https://api.telegram.org/bot123:synthetic-token/sendMessage"')
+                printf '%s\n' "${options%% --config *}" >> "$WORK_DIR/telegram-curl-options"
+                printf '%s\n200' '{"ok":true,"result":{}}'
+                ;;
+            *) return 95 ;;
+        esac
+    }
+    for scenario in '6:DNS 解析失败' '7:连接失败' '28:请求超时' '35:网络请求失败'; do
+        fixture_curl_status=${scenario%%:*}
+        reason=${scenario#*:}
+        : > "$CRON_LOG"
+        status=0
+        output=$(main --notify test webhook 2>&1) || status=$?
+        if [ "$status" -ne 1 ]; then
+            printf 'CLI returned %s with requested fixture curl exit %s\n' "$status" "$fixture_curl_status" >&2
+            return 1
+        fi
+        if [[ "$output" != *"$reason"* ]] || ! grep -Fq "Webhook：发送失败（$reason）" "$CRON_LOG"; then
+            printf 'Webhook did not classify curl exit %s in UI and log\n' "$fixture_curl_status" >&2
+            failed=1
+        fi
+        if [[ "$output" == *synthetic-timeout-* ]] || grep -Fq 'synthetic-timeout-' "$CRON_LOG"; then
+            printf 'Webhook disclosed fixture request or response details on curl exit %s\n' "$fixture_curl_status" >&2
+            return 1
+        fi
+    done
+
+    ntc22_tg_cron || return 1
+    ntc22_tg_usage limited 499
+    : > "$CRON_LOG"
+    fixture_curl_status=28
+    ntc22_tg_cron || return 1
+    if ! grep -Fq 'Webhook：发送失败（请求超时）' "$CRON_LOG"; then
+        printf '%s\n' 'Scheduled notification did not log the timeout' >&2
+        failed=1
+    fi
+    fixture_curl_status=0
+    ntc22_tg_cron || return 1
+    if [ "$(ntc_kv "$WORK_DIR/notify-channel-state/webhook/last_traffic_notification" STATUS)" != 限速 ]; then
+        printf '%s\n' 'Scheduled notification did not advance after a successful retry' >&2
+        return 1
+    fi
+    if [ "$(wc -l < "$WORK_DIR/webhook-curl-options")" != 6 ]; then
+        printf '%s\n' 'The fixture did not observe four manual and two scheduled Webhook requests' >&2
+        return 1
+    fi
+    if grep -vE -q -- '(^| )--connect-timeout 5 --max-time 10( |$)' "$WORK_DIR/webhook-curl-options"; then
+        printf '%s\n' 'Webhook did not use the fixed 5-second connection and 10-second total timeout' >&2
+        failed=1
+    fi
+    if ! main --test >/dev/null; then
+        printf '%s\n' 'The Telegram test entry failed in the timeout fixture' >&2
+        return 1
+    fi
+    [ "$(wc -l < "$WORK_DIR/telegram-curl-options")" = 2 ] || return 1
+    if grep -vE -q -- '(^| )--connect-timeout 10 --max-time 30( |$)' "$WORK_DIR/telegram-curl-options"; then return 1; fi
+    return "$failed"
+}
+
+run_test 'notifications classify network errors and retain Telegram timeout settings' test_ntc223_notify_distinguishes_network_failures

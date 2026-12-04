@@ -823,3 +823,42 @@ test_ntc223_notify_optional_fields_can_be_cleared_from_menu() {
 }
 
 run_test 'notification menus can clear optional credentials and keywords without changing CLI input' test_ntc223_notify_optional_fields_can_be_cleared_from_menu
+
+test_ntc223_notify_saves_unknown_lines_unchanged() {
+    local entry output expected_size cron_before failed=0
+    ntc222_notify_fixture || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    ntc222_notify_configure_wecom || return 1
+    {
+        printf '%s\n' 'FUTURE_HEADER=  synthetic-unknown\value=more  ' $'FUTURE_HEADER=another\tvalue\r'
+        printf '%s' 'FUTURE_SECRET=synthetic-final-without-newline'
+    } > "$WORK_DIR/unknown-lines" || return 1
+    command cat "$WORK_DIR/unknown-lines" >> "$NTC222_CHANNEL_CONFIG" || return 1
+    expected_size=$(wc -c < "$WORK_DIR/unknown-lines") || return 1
+    cron_before=$(sha256sum "$WORK_DIR/crontab") || return 1
+    for entry in cli menu; do
+        if [ "$entry" = cli ]; then
+            output=$(main --notify wecom --url - <<< 'https://fixture.invalid/wecom?key=synthetic-new-cli-url') || return 1
+            [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WECOM_URL)" = 'https://fixture.invalid/wecom?key=synthetic-new-cli-url' ] || return 1
+        else
+            output=$(main --notify <<< $'2\n6\nsynthetic-menu-word\n\n0\n0') || return 1
+            [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" FEISHU_KEYWORD)" = 'synthetic-menu-word' ] || return 1
+        fi
+        if ! cmp -s "$WORK_DIR/unknown-lines" <(tail -c "$expected_size" "$NTC222_CHANNEL_CONFIG"); then
+            printf 'Unknown configuration lines changed after %s save\n' "$entry" >&2
+            failed=1
+            # Give the menu an independent baseline even if the CLI already dropped the lines.
+            if [ "$entry" = cli ]; then
+                sed -i '/^FUTURE_/d' "$NTC222_CHANNEL_CONFIG" || return 1
+                command cat "$WORK_DIR/unknown-lines" >> "$NTC222_CHANNEL_CONFIG" || return 1
+            fi
+        fi
+        [[ "$output" != *synthetic-unknown* && "$output" != *synthetic-final-without-newline* ]] || return 1
+        [ "$(stat -c %a "$NTC222_CHANNEL_CONFIG")" = 600 ] || return 1
+        [ "$(sha256sum "$WORK_DIR/crontab")" = "$cron_before" ] || return 1
+    done
+    [ ! -e "$WORK_DIR/channel-requests" ] || return 1
+    return "$failed"
+}
+
+run_test 'notification CLI and menu preserve unknown configuration lines byte for byte' test_ntc223_notify_saves_unknown_lines_unchanged

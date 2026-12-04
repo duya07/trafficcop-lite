@@ -1845,7 +1845,7 @@ telegram_send_message() {
     return 1
 }
 
-# 独立渠道配置由调用者的局部关联数组接收，只读固定键，不执行配置内容。
+# 独立渠道只解析固定键；保存时另外收集未知键所在行，内容保持不透明。
 notify_field_allowed() {
     case "$1:$2" in
         wecom:ENABLED|wecom:URL|feishu:ENABLED|feishu:URL|feishu:SECRET|feishu:KEYWORD|\
@@ -1856,17 +1856,27 @@ notify_field_allowed() {
 }
 
 read_notify_channels() {
-    local file="$WORK_DIR/notify_channels.conf" key value channel field
+    local file="$WORK_DIR/notify_channels.conf" key value channel field line_end
     NOTIFY_VALUES=()
     [ ! -L "$file" ] || return 1
     [ -e "$file" ] || return 0
     [ -f "$file" ] && [ -O "$file" ] && [ "$(stat -c %a -- "$file")" = 600 ] || return 1
-    while IFS= read -r value || [ -n "$value" ]; do
+    while true; do
+        line_end=$'\n'
+        if ! IFS= read -r value; then
+            [ -n "$value" ] || break
+            line_end=''
+        fi
         [[ "$value" == *=* ]] || continue
         key=${value%%=*}
         channel=${key%%_*}
         field=${key#*_}
-        notify_field_allowed "${channel,,}" "$field" || continue
+        if ! notify_field_allowed "${channel,,}" "$field"; then
+            if [ "${1:-}" = --preserve-unknown ]; then
+                NOTIFY_UNKNOWN_LINES+=("$value$line_end")
+            fi
+            continue
+        fi
         [ "$key" = "${channel^^}_$field" ] && [[ ! -v NOTIFY_VALUES[$key] ]] || return 1
         NOTIFY_VALUES[$key]=${value#*=}
     done < "$file"
@@ -1994,7 +2004,8 @@ notify_read_input() {
 notify_save_channel() {
     local channel="$1" prefix="${1^^}" field name candidate ready=false cron_state created_cron=false stored_channel
     local -A NOTIFY_VALUES=()
-    if ! read_notify_channels; then
+    local -a NOTIFY_UNKNOWN_LINES=()
+    if ! read_notify_channels --preserve-unknown; then
         ui_err '通知渠道配置无法读取，未保存。'
         return 1
     fi
@@ -2023,15 +2034,18 @@ notify_save_channel() {
     fi
     if notify_any_ready || (read_config --read-only && [ "$TG_DISABLED" = false ]); then ready=true; fi
     candidate=$(mktemp "$WORK_DIR/.notify-channels.XXXXXX") || return 1
-    if ! {
+    if ! (
         for stored_channel in "${NOTIFY_CHANNELS[@]}"; do
             for field in "${NOTIFY_FIELDS[@]}"; do
                 notify_field_allowed "$stored_channel" "$field" || continue
                 name="${stored_channel^^}_$field"
-                if [[ -v NOTIFY_VALUES[$name] ]]; then printf '%s=%s\n' "$name" "${NOTIFY_VALUES[$name]}"; fi
+                if [[ -v NOTIFY_VALUES[$name] ]]; then
+                    printf '%s=%s\n' "$name" "${NOTIFY_VALUES[$name]}" || exit 1
+                fi
             done
         done
-    } > "$candidate"; then
+        printf '%s' "${NOTIFY_UNKNOWN_LINES[@]}"
+    ) > "$candidate"; then
         rm -f -- "$candidate"
         ui_err '写入通知渠道配置失败，未保存。'
         return 1

@@ -1641,7 +1641,7 @@ machine_set_enforcement() {
 
 # 宽限 $1 分钟（1–1440）：期间只统计、不限速，到期后自动恢复限制。
 machine_grace() {
-    local minutes until_epoch until_text
+    local minutes until_epoch until_text during_grace="不限速"
     if ! minutes=$(ntc_int "${1:-}" 1 1440); then
         ui_err "宽限时间必须是 1–1440 的整数（分钟）。"
         return 2
@@ -1650,14 +1650,20 @@ machine_grace() {
     until_epoch=$(( $(date +%s) + minutes * 60 ))
     machine_set_enforcement grace "$until_epoch" enforcement-grace || return 1
     until_text=$(date -d "@$until_epoch" '+%m-%d %H:%M' 2>/dev/null) || until_text=""
-    ui_ok "已宽限 $minutes 分钟${until_text:+（到 $until_text）}：期间只统计、不限速，到期后自动恢复限制。"
+    [ "$(ntc_kv "$CONFIG_FILE" LIMIT_MODE)" != shutdown ] || during_grace="不关机"
+    if [ -n "$until_text" ]; then
+        ui_ok "已宽限 $minutes 分钟，到 $until_text 为止只统计、$during_grace，之后自动恢复。"
+    else
+        ui_ok "已宽限 $minutes 分钟，期间只统计、$during_grace，之后自动恢复。"
+    fi
 }
 
 # 菜单：先问分钟数（读到输入结束即取消，不做任何改动），再撤销限速、写状态。
 machine_grace_interactive() {
-    local minutes
+    local minutes during_grace="不限速"
     machine_require_active_config || return 1
-    ui_note "宽限期间流量照常统计，达到阈值也不限速、不关机；到期后自动恢复限制。"
+    [ "$(ntc_kv "$CONFIG_FILE" LIMIT_MODE)" != shutdown ] || during_grace="不关机"
+    ui_note "宽限期间只统计、$during_grace，之后自动恢复。"
     if ! ui_read_int minutes "宽限多少分钟（1–1440）" 10 1 1440; then
         ui_note "已取消，未做任何改动。"
         return 1
@@ -1669,11 +1675,11 @@ machine_grace_interactive() {
 machine_pause() {
     machine_require_active_config || return 1
     if [ "$(ntc_kv "$ENFORCEMENT_STATE_FILE" MODE)" = paused ]; then
-        ui_ok "限制本来就处于暂停状态，未做改动。"
+        ui_ok "限制已经是暂停状态，没有改动。"
         return 0
     fi
     machine_set_enforcement paused 0 enforcement-pause || return 1
-    ui_ok "已暂停限制：流量照常统计，达到阈值也不限速、不关机。"
+    ui_ok "已暂停限制：照常统计，到了触发线也不限速、不关机。"
     ui_note "恢复：在「限制执行」里选「恢复限制」，或运行 sudo ntc resume。"
 }
 
@@ -1681,7 +1687,7 @@ machine_pause() {
 machine_resume() {
     machine_require_active_config || return 1
     if [ ! -e "$ENFORCEMENT_STATE_FILE" ]; then
-        ui_ok "当前没有宽限或暂停，限制本来就按配置执行。"
+        ui_ok "现在没有宽限或暂停，限制正常执行中，没有改动。"
         return 0
     fi
     if ! acquire_monitor_cleanup_lock; then
@@ -1702,7 +1708,11 @@ machine_resume() {
         return 1
     fi
     release_monitor_cleanup_lock
-    ui_ok "已恢复限制：达到阈值后按配置执行（整机限速仍遵守开机宽限）。"
+    if [ "$(ntc_kv "$CONFIG_FILE" LIMIT_MODE)" = shutdown ]; then
+        ui_ok "已恢复限制，用到触发线就关机。"
+    else
+        ui_ok "已恢复限制，用到触发线就整机限速（开机宽限照常）。"
+    fi
     ntc_operation_log enforcement-resume success
 }
 
@@ -1755,7 +1765,7 @@ machine_boot_grace_interactive() {
         return 1
     fi
     current=$(ntc_int "$(ntc_kv "$CONFIG_FILE" TC_BOOT_GRACE_MINUTES)" 0 1440) || current=10
-    ui_note "开机后这段时间内只统计、不限速，防止限速规则在开机时就把机器卡住（0 = 开机后立即限速）。"
+    ui_note "开机后这段时间内不限速，免得刚开机就连不上。0 表示开机后立即限速。"
     if ! ui_read_int minutes "开机宽限（分钟，0–1440）" "$current" 0 1440; then
         ui_note "已取消，未修改。"
         return 1
@@ -1797,7 +1807,8 @@ machine_clear_tc_interactive() {
 }
 
 machine_disable_interactive() {
-    ui_note "停用后不再统计、限速或关机：移除每分钟的检查任务，撤销 NTC 的整机限速，取消 NTC 安排的计划关机；配置先备份。"
+    ui_note "停用后不统计、不限速、不关机：删掉每分钟的检查，解除 NTC 的整机限速，取消 NTC 安排的关机。"
+    ui_note "配置会先备份，之后可以选 8 恢复。"
     if ! ui_confirm "停用流量监控？" n; then
         ui_note "已取消，未做任何改动。"
         return 1
@@ -1886,7 +1897,7 @@ machine_status_collect() {
         MS_ENF_BRIEF="已停用" MS_ENF_TEXT="已停用：不统计、不限速、不关机"
     elif [ "$MS_ENF_MODE" = paused ]; then
         MS_ENF_BRIEF="已暂停" MS_ENF_TEXT="已暂停，直到手动恢复"
-        [ "$MS_ENF_REASON" != shutdown_reboot ] || MS_ENF_TEXT="已暂停（关机后重启保护），直到手动恢复"
+        [ "$MS_ENF_REASON" != shutdown_reboot ] || MS_ENF_TEXT="已暂停（超额关机后重新开机，自动暂停），选 3 恢复"
     elif [ "$MS_ENF_MODE" = grace ] && [[ "$MS_ENF_UNTIL" =~ ^[0-9]{1,12}$ ]] && [ "$MS_ENF_UNTIL" -gt "$MS_NOW" ]; then
         hhmm=$(date -d "@$MS_ENF_UNTIL" '+%m-%d %H:%M' 2>/dev/null) || hhmm="?"
         MS_ENF_BRIEF="宽限中"
@@ -1897,10 +1908,10 @@ machine_status_collect() {
 # 超额后的处理与开机宽限两行（菜单标题与状态共用）；需先运行 machine_status_collect。
 machine_action_rows() {
     if [ "$MS_LIMIT_MODE" = shutdown ]; then
-        ui_kv "执行方式" "关机"
+        ui_kv "超额处理" "关机"
         return 0
     fi
-    ui_kv "执行方式" "整机限速 ${MS_SPEED:-?} kbit/s"
+    ui_kv "超额处理" "整机限速 ${MS_SPEED:-?} kbit/s"
     if [ "$MS_BOOT_GRACE" -eq 0 ]; then
         ui_kv "开机宽限" "0（开机后立即限速）"
     else
@@ -1925,7 +1936,7 @@ show_status() {
     fi
     show_monitor_task_status
     if ! $MS_CRON_OK; then
-        ui_kv "定时任务" "无法读取 root crontab"
+        ui_kv "定时任务" "读不到"
     elif $MS_CRON_ENTRY; then
         ui_kv "定时任务" "已安装（每分钟检查一次）"
     else
@@ -1937,12 +1948,12 @@ show_status() {
     interface=$(get_main_interface)
     state_interface="$(tc_state_value "INTERFACE")"
     if [ -z "$TC_BIN" ]; then
-        tc_text="无法检测（未找到 tc 命令）"
+        tc_text="无法检测（缺少 tc 命令，选 8 安装依赖）"
     elif [ -n "$state_interface" ]; then
         qdisc_line="$(tc_root_qdisc "$state_interface")"
         query_status=$?
         if [ "$query_status" -eq 2 ]; then
-            tc_text="无法检测（tc 查询失败）"
+            tc_text="无法检测（读取限速规则失败）"
         else
             [ "$query_status" -eq 0 ] || qdisc_line=""
             state_schema="$(tc_state_value SCHEMA)"
@@ -1952,21 +1963,21 @@ show_status() {
                 class_output="$(tc_class_output "$state_interface")"
                 query_status=$?
                 if [ "$query_status" -eq 2 ]; then
-                    tc_text="无法检测（tc 查询失败）"
+                    tc_text="无法检测（读取限速规则失败）"
                 elif echo "$qdisc_line" | grep -Eq '^qdisc htb 1:([[:space:]]|$)' &&
                      printf '%s\n' "$class_output" | grep -Eq '^class htb 1:1([[:space:]]|$)' &&
                      printf '%s\n' "$class_output" | grep -Eq '^class htb 1:30([[:space:]]|$)'; then
                     tc_text="NTC 整机限速生效中（$state_interface，${state_speed} kbit/s）"
                 else
-                    tc_text="NTC 的限速记录与当前 TC 层级不一致，请运行 sudo ntc self-check"
+                    tc_text="NTC 的限速规则和记录对不上，请运行 sudo ntc self-check"
                 fi
             elif echo "$qdisc_line" | grep -q " tbf "; then
                 state_qdisc_line="$(tc_state_value "QDISC_LINE")"
                 if { [ -n "$state_qdisc_line" ] && [ "$qdisc_line" = "$state_qdisc_line" ]; } \
                     || { [ -z "$state_qdisc_line" ] && [[ "$state_speed" =~ ^[0-9]+$ ]] && echo "$qdisc_line" | grep -Eq "rate[[:space:]]+${state_speed}[Kk]bit"; }; then
-                    tc_text="NTC 整机限速生效中（旧版 tbf）"
+                    tc_text="NTC 整机限速生效中（旧版规则）"
                 else
-                    tc_text="限速记录与当前 tbf 不一致（按外部规则保留）"
+                    tc_text="限速规则和记录对不上，按其他程序的规则保留"
                 fi
             else
                 tc_text="NTC 有限速记录，但规则不在（下一轮检查会处理）"
@@ -1978,11 +1989,11 @@ show_status() {
         qdisc_line="$(tc_root_qdisc "$interface")"
         query_status=$?
         if [ "$query_status" -eq 2 ]; then
-            tc_text="无法检测（tc 查询失败）"
+            tc_text="无法检测（读取限速规则失败）"
         elif echo "$qdisc_line" | grep -q " tbf "; then
-            tc_text="检测到外部 tbf（不是 NTC 的）"
+            tc_text="有其他程序设置的整机限速（不是 NTC 的）"
         elif echo "$qdisc_line" | grep -Eq '^qdisc htb 1:([[:space:]]|$)'; then
-            tc_text="NTC 未限速（统一 HTB 存在，没有整机上限）"
+            tc_text="NTC 未限速"
             tc_color="$GREEN"
         else
             tc_text="NTC 未限速"
@@ -2191,7 +2202,7 @@ machine_menu() {
             return 0
         fi
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 9); then
-            ui_warn "无效选择，请输入 0–9。"
+            ui_warn "请输入 0–9 的编号。"
             sleep 1
             continue
         fi

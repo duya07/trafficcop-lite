@@ -2895,7 +2895,7 @@ test_machine_disabled_enforcement_status_has_highest_priority() {
     CYAN=''; RED=''; YELLOW=''; GREEN=''; NC=''
     printf '%s\n' 'LIMIT_MODE=tc' 'DISABLED=true' 'DISABLED_TIME=2026-08-28T00:00:00+0800' > "$CONFIG_FILE"
 
-    # 2.0 machine-limit：show_status 的数据改由 machine_status_collect 收集，「执行方式」「开机宽限」两行由
+    # 2.0 machine-limit：show_status 的数据改由 machine_status_collect 收集，「超额处理」「开机宽限」两行由
     # machine_action_rows 输出，都需一并加载。
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" show_monitor_task_status || return 1
     load_function "$ROOT_DIR/trafficcop-lite-machine-limit.sh" machine_status_collect || return 1
@@ -2911,7 +2911,7 @@ test_machine_disabled_enforcement_status_has_highest_priority() {
         # 2.0 machine-limit 有意改变：状态行改为 ui_kv 样式（原为「限制执行: 已禁用」），措辞统一为“停用”。
         grep -Eq '^  限制执行  已停用' "$work/output" || return 1
         # 停用后仍列出配置的执行方式与开机宽限（machine_action_rows）；标准错误为空（没有漏加载的函数）。
-        grep -Eq '^  执行方式  整机限速' "$work/output" && grep -Eq '^  开机宽限  10 分钟' "$work/output" || return 1
+        grep -Eq '^  超额处理  整机限速' "$work/output" && grep -Eq '^  开机宽限  10 分钟' "$work/output" || return 1
         [ ! -s "$work/errors" ] || return 1
         ! grep -Eq '已暂停|宽限中|按配置执行' "$work/output" || return 1
     done
@@ -7019,6 +7019,59 @@ test_ml_cli_actions_write_state() {
     assert_absent "$ML_CALLS"
 }
 
+# CLI 和菜单调用真实限制控制；只固定外部时钟、身份，状态和监控锁都在私有目录。
+# shellcheck disable=SC2034,SC2317,SC2329
+test_ntc224_machine_grace_and_resume_follow_action() {
+    local work limit_mode absent_action resume_text now until_text status=0
+    work=$(mktemp -d "$TEST_ROOT/ntc224-machine-action.XXXXXX") || return 1
+    # shellcheck source=/dev/null
+    source "$ROOT_DIR/trafficcop-lite-machine-limit.sh"
+    WORK_DIR="$work"
+    CONFIG_FILE="$work/config"
+    ENFORCEMENT_STATE_FILE="$work/enforcement"
+    TC_STATE_FILE="$work/tc-state"
+    SHUTDOWN_STATE_FILE="$work/shutdown-state"
+    MONITOR_LOCK_FILE="$work/monitor.lock"
+    SCRIPT_PATH="$work/monitor.sh"
+    TC_BIN=''
+    COLUMNS=120
+    export TZ=UTC
+    now=$(command date -d '2026-12-04 12:00:00' +%s) || return 1
+    until_text='12-04 12:30'
+    date() {
+        if [ "$*" = +%s ]; then printf '%s\n' "$now"; else command date "$@"; fi
+    }
+    id() {
+        if [ "$*" = -u ]; then printf '0\n'; else command id "$@"; fi
+    }
+    for limit_mode in shutdown tc; do
+        case "$limit_mode" in
+            shutdown) absent_action='不关机'; resume_text='已恢复限制，用到触发线就关机。' ;;
+            tc) absent_action='不限速'; resume_text='已恢复限制，用到触发线就整机限速（开机宽限照常）。' ;;
+        esac
+        printf '%s\n' "LIMIT_MODE=$limit_mode" > "$CONFIG_FILE"
+        main --grace 30 > "$work/cli-grace" 2>&1 || return 1
+        [ "$(ntc_kv "$ENFORCEMENT_STATE_FILE" MODE)" = grace ] || return 1
+        [ "$(ntc_kv "$ENFORCEMENT_STATE_FILE" UNTIL_EPOCH)" = "$((now + 1800))" ] || return 1
+        if ! grep -Fq "已宽限 30 分钟，到 $until_text 为止只统计、$absent_action，之后自动恢复。" "$work/cli-grace"; then
+            printf '%s CLI grace did not describe its configured action\n' "$limit_mode" >&2
+            status=1
+        fi
+        machine_grace_interactive <<< 30 > "$work/menu-grace" 2>&1 || return 1
+        if ! grep -Fq "宽限期间只统计、$absent_action，之后自动恢复。" "$work/menu-grace"; then
+            printf '%s interactive grace did not describe its configured action\n' "$limit_mode" >&2
+            status=1
+        fi
+        main --resume > "$work/resume" 2>&1 || return 1
+        assert_absent "$ENFORCEMENT_STATE_FILE" || return 1
+        if ! grep -Fq "$resume_text" "$work/resume"; then
+            printf '%s resume did not describe its configured action\n' "$limit_mode" >&2
+            status=1
+        fi
+    done
+    return "$status"
+}
+
 # --clear-tc：解除后说明仍超额时下一分钟会再次限速；菜单里先说明再确认，没有 NTC 限速时不确认。
 # shellcheck disable=SC2034,SC2209,SC2317,SC2329
 test_ml_clear_tc_explains_relimit() {
@@ -7155,7 +7208,7 @@ test_ml_menu_renders_without_terminal() {
     grep -Fq '临时调整' "$work/out" && grep -Fq '设置' "$work/out" || return 1
     grep -Fq '1. 宽限一段时间' "$work/out" && grep -Fq '4. 立即解除当前限速' "$work/out" || return 1
     grep -Fq '8. 从停用前的备份恢复配置' "$work/out" && grep -Fq '9. 详细状态' "$work/out" || return 1
-    grep -Fq '0. 返回' "$work/out" && grep -Fq '执行方式  整机限速 50 kbit/s' "$work/out" || return 1
+    grep -Fq '0. 返回' "$work/out" && grep -Fq '超额处理  整机限速 50 kbit/s' "$work/out" || return 1
     ! grep -q "$(printf '\033')" "$work/out" || return 1
     assert_absent "$ML_CALLS" || return 1
 
@@ -7165,7 +7218,7 @@ test_ml_menu_renders_without_terminal() {
 
     printf '%s\n' x 12 0 > "$work/in-invalid"
     ( main ) < "$work/in-invalid" > "$work/out" 2>&1 || return 1
-    [ "$(grep -c '无效选择' "$work/out")" -eq 2 ] || return 1
+    [ "$(grep -Fc '请输入 0–9 的编号。' "$work/out")" -eq 2 ] || return 1
     assert_absent "$ML_CALLS" || return 1
 
     printf '%s\n' 2 '' 9 '' 0 > "$work/in-actions"
@@ -7696,6 +7749,7 @@ test_ml_failure_messages_match_what_happened() {
 run_test 'machine-limit keeps v2.13 as the first version marker (2.0)' test_ml_version_header_stays_first
 run_test 'machine-limit CLI rejects bad arguments with exit 2 before touching state (2.0)' test_ml_cli_rejects_bad_arguments
 run_test 'machine-limit CLI actions never read stdin (2.0)' test_ml_cli_dispatch_never_reads_stdin
+run_test 'machine-limit CLI and menu describe grace and resume for the configured action' test_ntc224_machine_grace_and_resume_follow_action
 run_test 'machine-limit --grace/--pause/--resume/--boot-grace write the expected state (2.0)' test_ml_cli_actions_write_state
 run_test 'machine-limit --clear-tc explains that the next check may limit again (2.0)' test_ml_clear_tc_explains_relimit
 run_test 'machine-limit enable runs monitor --check instead of --run (2.0)' test_ml_enable_runs_check_instead_of_run

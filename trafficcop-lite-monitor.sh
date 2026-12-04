@@ -6400,21 +6400,31 @@ monitor_check_now() {
     ROUND_LOG_STATUS="$rc"
     if [ "$rc" -ne 0 ]; then
         reason=$(ntc_kv "$HEALTH_STATE_FILE" REASON) || reason=""
-        ui_err "检查失败：${reason:-原因见日志}"
+        if [ -n "$reason" ]; then
+            ui_err "检查失败：$reason"
+        else
+            ui_err "检查失败，原因见事件日志（选 6 → 1，或 sudo ntc logs events）"
+        fi
         if [ -n "$ROUND_LOG_BUFFER" ] && [ -s "$ROUND_LOG_BUFFER" ]; then
             ui_note "本轮最后几行输出："
             tail -n 8 "$ROUND_LOG_BUFFER" | sed 's/^/    /'
         fi
     elif [ "${DISABLED:-false}" = "true" ]; then
-        ui_warn "流量监控已停用：不统计也不限速（在 ntc 主菜单的「限制执行」里启用）。"
+        ui_warn "流量监控已停用，不统计、不限速、不关机。要重新启用，选 3 限制执行 → 7。"
     else
         status=$(ntc_kv "$USAGE_STATE_FILE" STATUS) || status=""
         usage=$(ntc_kv "$USAGE_STATE_FILE" USAGE) || usage="?"
         threshold=$(ntc_kv "$USAGE_STATE_FILE" LIMIT_THRESHOLD) || threshold="?"
         unit=$(ntc_kv "$USAGE_STATE_FILE" UNIT) || unit=""
-        text="本期已用 $(ntc_num "$usage" 2>/dev/null || printf '%s' "$usage") $unit / 阈值 $(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold") $unit，$(usage_status_label "$status")"
-        [ "$status" != limited ] || text+=" ${LIMIT_SPEED:-20} kbit/s"
-        if [ "$status" = normal ]; then ui_ok "检查完成：$text。"; else ui_warn "检查完成：$text。"; fi
+        usage=$(ntc_num "$usage" 2>/dev/null || printf '%s' "$usage")
+        threshold=$(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold")
+        if [ "$status" = normal ]; then
+            ui_ok "检查完成：本期已用 $usage $unit，触发线 $threshold $unit，没有超。"
+        else
+            text="本期已用 $usage $unit / 阈值 $threshold $unit，$(usage_status_label "$status")"
+            [ "$status" != limited ] || text+=" ${LIMIT_SPEED:-20} kbit/s"
+            ui_warn "检查完成：$text。"
+        fi
     fi
     round_log_finish "$rc"
     return "$rc"
@@ -6566,7 +6576,7 @@ status_collect() {
 }
 
 status_print_human() {
-    local unit_label color text elapsed left avg projected hit hhmm warn_text tc_text
+    local unit_label color text elapsed left avg projected hit hhmm warn_text tc_text left_text
     ui_title "状态详情" "$(hostname -s 2>/dev/null || uname -n)"
     if ! $ST_CONFIGURED; then
         ui_warn "尚未配置流量监控：运行 sudo ntc config，或在 ntc 主菜单选「修改监控配置」。"
@@ -6580,7 +6590,12 @@ status_print_human() {
         text="$(ntc_period_label "$TRAFFIC_PERIOD" "$PERIOD_START_DAY" "$PERIOD_START_MONTH")：$ST_PERIOD_START 至 $ST_PERIOD_END"
         if [ -n "$ST_FORECAST" ]; then
             read -r elapsed _ left avg projected hit <<< "$ST_FORECAST"
-            text+="，还剩 $(ntc_days_left_text "$left")"
+            left_text=$(ntc_days_left_text "$left")
+            if [[ "$left_text" == 不到* ]]; then
+                text+="，还剩${left_text}"
+            else
+                text+="，还剩 ${left_text}"
+            fi
         fi
         ui_kv "周期" "$text"
         if [ -n "$ST_USAGE" ]; then
@@ -6597,18 +6612,18 @@ status_print_human() {
                 ui_kv "本期已用" "$(ntc_num "$ST_USAGE") $unit_label / $(ntc_num "$TRAFFIC_LIMIT") $unit_label${text:+  $text}"
             fi
         else
-            ui_kv "本期已用" "暂时无法读取（vnStat 数据不可用）"
+            ui_kv "本期已用" "暂时读不到流量数据。一分钟后再看；一直这样就选 8 检查依赖"
         fi
-        ui_kv "执行阈值" "$(ntc_num "$ST_THRESHOLD") $unit_label（限额 − 提前量 $(ntc_num "$TRAFFIC_TOLERANCE") $unit_label）"
+        ui_kv "触发线" "$(ntc_num "$ST_THRESHOLD") $unit_label（限额 $(ntc_num "$TRAFFIC_LIMIT") $unit_label − 提前量 $(ntc_num "$TRAFFIC_TOLERANCE") $unit_label）"
         if [ -n "$ST_FORECAST" ]; then
             if [ "$hit" = 0 ]; then
-                ui_kv "本期预计" "已达到阈值"
+                ui_kv "本期预计" "已到触发线"
             elif awk -v e="$elapsed" 'BEGIN { exit !(e < 1) }'; then
                 ui_kv "本期预计" "本期刚开始，满一天后显示预计用量"
             elif [ "$hit" != -1 ]; then
-                ui_row "$DIM" "本期预计" "约 $(ntc_num "$projected") $unit_label，按目前速度 $(date -d "@$hit" '+%m-%d %H:%M' 2>/dev/null || echo '?') 达到阈值" "$YELLOW"
+                ui_row "$DIM" "本期预计" "约 $(ntc_num "$projected") $unit_label，照现在的速度 $(date -d "@$hit" '+%m-%d %H:%M' 2>/dev/null || echo '?') 用到触发线" "$YELLOW"
             else
-                ui_kv "本期预计" "约 $(ntc_num "$projected") $unit_label（按本期日均 $(ntc_num "$avg") $unit_label），本期不会达到阈值"
+                ui_kv "本期预计" "约 $(ntc_num "$projected") $unit_label，本期日均 $(ntc_num "$avg") $unit_label，本期用不到触发线"
             fi
         fi
         if [ "$LIMIT_MODE" = shutdown ]; then
@@ -6637,8 +6652,8 @@ status_print_human() {
     if ! $ST_CRON_OK; then
         ui_kv "定时任务" "无法读取 root crontab"
     else
-        text="监控：$($ST_CRON_MONITOR && printf '已安装' || printf '未安装')"
-        text+="；Telegram：$($ST_CRON_TELEGRAM && printf '已安装' || printf '未安装')"
+        text="流量检查 $($ST_CRON_MONITOR && printf '已安装' || printf '未安装')"
+        text+=" · Telegram $($ST_CRON_TELEGRAM && printf '已安装' || printf '未安装')"
         ui_kv "定时任务" "$text"
     fi
     case "$ST_TG" in
@@ -6655,7 +6670,7 @@ status_print_human() {
             ;;
     esac
     if [ -z "$TC_BIN" ]; then
-        ui_kv "TC" "未找到 tc 命令"
+        ui_kv "限速规则" "未找到 tc 命令"
     elif [ -n "${MAIN_INTERFACE:-}" ]; then
         case "$ST_TC_ACTIVE" in
             yes) tc_text="NTC 整机限速生效中（$(ntc_kv "$TC_STATE_FILE" LIMIT_SPEED) kbit/s）" ;;
@@ -6666,15 +6681,15 @@ status_print_human() {
                     tc_text="NTC 未限速"
                 fi
                 ;;
-            *) tc_text="NTC 限速状态无法确认（运行 ntc self-check 查看）" ;;
+            *) tc_text="无法确认（运行 sudo ntc self-check 查看）" ;;
         esac
         [ -z "$ST_TC_DOG" ] || [ "$ST_TC_DOG" = 0 ] || tc_text+="；Dog 端口限速 ${ST_TC_DOG} 个"
-        ui_kv "TC" "$tc_text；根队列 ${ST_TC_ROOT:-无}"
+        ui_kv "限速规则" "$tc_text；根队列 ${ST_TC_ROOT:-无}"
     fi
     case "$ST_RECOVERY" in
-        enabled) ui_kv "自动恢复" "已启用（开机时检查 Dog/NTC 的 TC 规则）" ;;
-        disabled) ui_kv "自动恢复" "已安装，未启用" ;;
-        *) ui_kv "自动恢复" "未启用" ;;
+        enabled) ui_kv "开机恢复" "已开启" ;;
+        disabled) ui_kv "开机恢复" "已安装，未启用" ;;
+        *) ui_kv "开机恢复" "未启用" ;;
     esac
     case "$ST_VNSTAT" in
         running) ui_kv "vnStat" "守护进程运行中" ;;
@@ -6687,7 +6702,7 @@ status_print_human() {
 status_print_json() {
     local elapsed="" left="" avg="" projected="" hit="" unit=""
     if ! command -v jq >/dev/null 2>&1; then
-        echo "输出 JSON 需要 jq。" >&2
+        echo "--json 需要 jq，请先选 8 安装依赖。" >&2
         return 1
     fi
     [ -z "$ST_FORECAST" ] || read -r elapsed _ left avg projected hit <<< "$ST_FORECAST"
@@ -6751,7 +6766,7 @@ status_print_json() {
 }
 
 explain_print_human() {
-    local fields unit start_time next_date end_time state_text reason_text action_text
+    local unit state_text reason_text action_text
     if ! $ST_CONFIGURED; then
         printf '尚未配置流量监控：运行 sudo ntc config 开始。\n'
         return 0
@@ -6760,26 +6775,17 @@ explain_print_human() {
         printf '配置有误：%s\n' "$ST_CONFIG_ERROR"
         return 0
     fi
-    case "$TRAFFIC_MODE" in
-        in) fields=rx ;;
-        out) fields=tx ;;
-        total) fields='rx + tx' ;;
-        max) fields='max(本周期累计 rx, 本周期累计 tx)' ;;
-    esac
     unit=$(ntc_unit_label "$TRAFFIC_UNIT")
-    start_time=$(date -d "$ST_PERIOD_START 00:00:00" '+%F %T %Z %:z') || return 1
-    next_date=$(date -d "$ST_PERIOD_END next day" +%F) || return 1
-    end_time=$(date -d "$next_date 00:00:00" '+%F %T %Z %:z') || return 1
-    printf '网卡：%s\n统计方向：%s；vnStat 字段：%s\n' "$MAIN_INTERFACE" "$(ntc_mode_label "$TRAFFIC_MODE")" "$fields"
-    printf '本周期：%s 至 %s（终点不含）\n' "$start_time" "$end_time"
+    printf '网卡：%s\n统计方向：%s\n' "$MAIN_INTERFACE" "$(ntc_mode_label "$TRAFFIC_MODE")"
+    printf '本周期：%s 至 %s\n' "$ST_PERIOD_START" "$ST_PERIOD_END"
     printf '已用量：%s %s\n' "${ST_USAGE:-暂时无法读取}" "$unit"
-    printf '触发阈值：%s %s = 限额 %s − 容差 %s\n' "$ST_THRESHOLD" "$unit" "$TRAFFIC_LIMIT" "$TRAFFIC_TOLERANCE"
-    printf '容差用于提前触发；用量达到或超过阈值时执行超额动作。\n'
+    printf '触发线：%s %s = 限额 %s − 提前量 %s\n' "$ST_THRESHOLD" "$unit" "$TRAFFIC_LIMIT" "$TRAFFIC_TOLERANCE"
+    printf '用量到达触发线时执行超额处理。\n'
     if [ -n "$ST_USAGE" ]; then
         if compare_decimal "$ST_USAGE" "$ST_THRESHOLD" ge; then
-            printf '阈值判定：当前用量已达到触发阈值。\n'
+            printf '已到触发线。\n'
         else
-            printf '阈值判定：当前用量尚未达到触发阈值。\n'
+            printf '还没到触发线。\n'
         fi
     fi
     reason_text=$(enforcement_reason_label "$ST_ENF_REASON")
@@ -6803,9 +6809,9 @@ explain_print_human() {
     if [ "$LIMIT_MODE" = tc ]; then
         action_text="整机限速 ${LIMIT_SPEED} kbit/s；开机宽限 ${TC_BOOT_GRACE_MINUTES} 分钟"
         case "$ST_TC_ACTIVE" in
-            yes) printf '当前 TC 限速：已生效。\n' ;;
-            no) printf '当前 TC 限速：未生效。\n' ;;
-            *) printf '当前 TC 限速：无法确认。\n' ;;
+            yes) printf '整机限速：生效中。\n' ;;
+            no) printf '整机限速：没有生效。\n' ;;
+            *) printf '整机限速：无法确认。\n' ;;
         esac
     else
         action_text='整机关机'
@@ -6813,7 +6819,7 @@ explain_print_human() {
     if [ "${DISABLED:-false}" = true ]; then
         printf 'machine-limit：已停用；配置的超额动作：%s\n' "$action_text"
     else
-        printf 'machine-limit：已启用；配置的超额动作：%s\n' "$action_text"
+        printf '限制执行：已启用，超额处理是 %s\n' "$action_text"
     fi
 }
 

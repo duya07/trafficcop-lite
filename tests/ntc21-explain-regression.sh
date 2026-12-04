@@ -113,12 +113,17 @@ ntc21_explain_snapshot() {
     [ "$status" -eq "$expected" ] || return 1
     if [ "$expected" -eq 0 ]; then
         grep -Fq '网卡：ntc-fixture0' <<< "$human" || return 1
-        grep -Fq '统计方向：出+入；vnStat 字段：rx + tx' <<< "$human" || return 1
-        grep -Fq '触发阈值：499 GB = 限额 500 − 容差 1' <<< "$human" || return 1
+        grep -Fxq '统计方向：出+入' <<< "$human" || return 1
+        ! grep -Fq 'vnStat 字段' <<< "$human" || return 1
+        grep -Fq '触发线：499 GB = 限额 500 − 提前量 1' <<< "$human" || return 1
         grep -Fq "已用量：$(jq -r .usage <<< "$explain_json") GB" <<< "$human" || return 1
-        grep -Fq 'machine-limit：' <<< "$human" || return 1
+        if [ "$state" = disabled ]; then
+            grep -Fq 'machine-limit：已停用' <<< "$human" || return 1
+        else
+            grep -Fq '限制执行：已启用，超额处理是 整机限速 50 kbit/s' <<< "$human" || return 1
+        fi
         case "$state" in
-            normal) grep -Fq '当前用量尚未达到触发阈值' <<< "$human" || return 1 ;;
+            normal) grep -Fq '还没到触发线。' <<< "$human" || return 1 ;;
             limited)
                 grep -Fq '原因：整机限速 50 kbit/s' <<< "$human" || return 1
                 grep -Fq '最近执行记录：已整机限速' <<< "$human" || return 1
@@ -169,7 +174,7 @@ test_ntc21_explain_unavailable_is_nonzero() {
 }
 
 test_ntc21_explain_live_directions_and_timezone() {
-    local work mode expected out human
+    local work mode expected out human utc_projected
     work=$(mktemp -d "$TEST_ROOT/ntc21-explain-live.XXXXXX") || return 1
     ntc21_explain_fixture "$work" || return 1
     command rm "$USAGE_STATE_FILE"
@@ -183,8 +188,12 @@ test_ntc21_explain_live_directions_and_timezone() {
     F5_LOCAL_TZ=America/New_York
     unset TZ
     human=$(main --explain) || return 1
-    grep -Fq '2026-11-01 00:00:00 EDT -04:00' <<< "$human" || return 1
-    grep -Fq '2026-12-01 00:00:00 EST -05:00' <<< "$human" || return 1
+    grep -Fxq '本周期：2026-11-01 至 2026-11-30' <<< "$human" || return 1
+    utc_projected=$(jq -er .forecast.projected <<< "$out") || return 1
+    out=$(main --explain --json) || return 1
+    # 2026-11-01 的夏令时切换让这个账期比 30 天多 1 小时，预测仍用统计时区。
+    jq -e --argjson utc "$utc_projected" '.period.start == "2026-11-01" and .period.end == "2026-11-30"
+        and (.forecast.projected | type == "number" and . != $utc)' <<< "$out" >/dev/null || return 1
 }
 
 test_ntc21_status_and_explain_config_read_is_readonly() {

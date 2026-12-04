@@ -7064,7 +7064,7 @@ test_ml_enable_runs_check_instead_of_run() {
     clear_tc_rules_with_lock() { :; }
     bash() {
         printf '%s\n' "$*" >> "$work/calls"
-        printf '%s\n' '  ✓ 检查完成：本期已用 1 GB / 阈值 499 GB，流量正常。'
+        printf '%s\n' '  ✓ 检查完成：本期已用 1 GB，触发线 499 GB，没有超。'
     }
     add_cron_job() { printf '%s\n' cron >> "$work/calls"; }
 
@@ -7578,7 +7578,7 @@ test_ml_enable_keeps_active_pause_or_grace() {
     clear_tc_rules_with_lock() { :; }
     bash() {
         printf '%s\n' "$*" >> "$work/calls"
-        printf '%s\n' '  ✓ 检查完成：本期已用 1 GB / 阈值 499 GB，流量正常。'
+        printf '%s\n' '  ✓ 检查完成：本期已用 1 GB，触发线 499 GB，没有超。'
     }
     add_cron_job() { printf '%s\n' cron >> "$work/calls"; }
     now=$(date +%s)

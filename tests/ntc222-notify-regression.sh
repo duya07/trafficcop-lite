@@ -567,6 +567,65 @@ test_ntc222_notify_webhook_header_is_private_and_validated() {
     [ ! -e "$WORK_DIR/channel-requests" ]
 }
 
+test_ntc222_notify_webhook_header_matches_dog() {
+    local before header name output failed=0
+    local denied='Proxy-*、Host、Content-Type、Content-Length、Transfer-Encoding、Expect、Connection、Upgrade、Trailer、TE、Keep-Alive'
+    local -a invalid=('X:v' 'X: ' 'X:v: w' $'X: v\ttext' $'X: v\177')
+    ntc222_notify_fixture || return 1
+    sed -i 's/^TG_DISABLED=false/TG_DISABLED=true/' "$CONFIG_FILE" || return 1
+    curl() {
+        command cat >/dev/null || return 1
+        printf '%s\n' 'request' >> "$WORK_DIR/header-curl-calls"
+        printf '\n202'
+    }
+
+    printf '%s\n' 'http://fixture.invalid/webhook' 'X-Audit:  synthetic header: value' > "$WORK_DIR/webhook-input"
+    main --notify webhook --url - --header - --enable < "$WORK_DIR/webhook-input" >/dev/null || return 1
+    [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WEBHOOK_HEADER)" = 'X-Audit:  synthetic header: value' ] || return 1
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+    main --notify <<< $'4\n5\n\n\n0\n0' >/dev/null || return 1
+    [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" = "$before" ] || return 1
+    main --notify test webhook >/dev/null || return 1
+
+    for name in 'pRoXy-Authorization' 'Proxy-Custom' 'hOsT' 'Content-Type' 'Content-Length' \
+        'Transfer-Encoding' 'EXpect' 'Connection' 'Upgrade' 'TRAILER' 'tE' 'Keep-Alive'; do
+        invalid+=("$name: synthetic-header-value")
+    done
+    for header in "${invalid[@]}"; do
+        before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+        if output=$(main --notify webhook --header - <<< "$header" 2>&1); then
+            printf 'Webhook accepted invalid request header %q\n' "$header" >&2
+            failed=1
+        elif [[ "$output" != *'名称: 值'* || "$output" != *"$denied"* || "$output" == *synthetic-header-value* ]]; then
+            printf '%s\n' 'Webhook did not show its header format and forbidden names' >&2
+            failed=1
+        fi
+        if [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" != "$before" ]; then
+            printf '%s\n' 'Invalid Webhook request header changed configuration or cron' >&2
+            failed=1
+        fi
+    done
+
+    main --notify webhook --header - <<< '' >/dev/null || return 1
+    grep -Fxq 'WEBHOOK_HEADER=' "$NTC222_CHANNEL_CONFIG" || return 1
+    sed -i 's/^WEBHOOK_HEADER=$/WEBHOOK_HEADER=PrOxY-Custom: synthetic-header-value/' "$NTC222_CHANNEL_CONFIG" || return 1
+    output=$(main --notify status) || return 1
+    if [[ "$output" != *配置不完整* || "$output" == *synthetic-header-value* ]]; then
+        printf '%s\n' 'Webhook status did not safely identify the invalid persisted header' >&2
+        failed=1
+    fi
+    if main --notify test webhook >/dev/null 2>&1; then
+        printf '%s\n' 'A persisted forbidden header could still send a test request' >&2
+        failed=1
+    fi
+    ntc22_tg_cron || return 1
+    if [ "$(wc -l < "$WORK_DIR/header-curl-calls")" != 1 ] || [ -e "$WORK_DIR/notify-channel-state" ]; then
+        printf '%s\n' 'An invalid persisted Webhook header reached curl or notification state' >&2
+        failed=1
+    fi
+    return "$failed"
+}
+
 ntc222_notify_webhook_event_rounds() {
     sed -i -e 's/^TG_DISABLED=false/TG_DISABLED=true/' -e 's/^WARN_PERCENTS=off/WARN_PERCENTS=80,90/' "$CONFIG_FILE" || return 1
     main --notify wecom --url - --enable <<< "https://127.0.0.1:$NTC222_HTTP_PORT/accepted" >/dev/null || return 1
@@ -620,4 +679,5 @@ test_ntc222_notify_webhook_event_levels_and_retry() {
 
 run_test 'Webhook loopback keeps its JSON contract, optional header and HTTP semantics' test_ntc222_notify_webhook_over_loopback
 run_test 'Webhook headers stay private and malformed headers do not reach curl' test_ntc222_notify_webhook_header_is_private_and_validated
+run_test 'Webhook header format and forbidden names match Dog' test_ntc222_notify_webhook_header_matches_dog
 run_test 'Webhook emits all automatic event levels and only retries its failures' test_ntc222_notify_webhook_event_levels_and_retry

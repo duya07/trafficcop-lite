@@ -1888,15 +1888,16 @@ notify_url_origin() {
 }
 
 notify_header_valid() {
-    local LC_ALL=C header="$1" name
+    local LC_ALL=C header="$1" name value
     local name_pattern='^[A-Za-z0-9!#$%&'"'"'*+.^_`|~-]+$'
     [ -n "$header" ] || return 0
-    [[ "$header" == *:* && "$header" != *[[:cntrl:]]* ]] || return 1
+    [[ "$header" != *[[:cntrl:]]* ]] || return 1
     name=${header%%:*}
-    [[ "$name" =~ $name_pattern ]] || return 1
-    # 媒体类型和传输长度由发送器决定。
+    value=${header#*:}
+    [[ "$name" =~ $name_pattern && "$value" == ' '?* ]] || return 1
+    # 与 Dog 一致，保留由 HTTP 客户端控制的传输和连接请求头。
     case "${name,,}" in
-        content-type|content-length|transfer-encoding) return 1 ;;
+        proxy-*|host|content-type|content-length|transfer-encoding|expect|connection|upgrade|trailer|te|keep-alive) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1998,14 +1999,14 @@ notify_save_channel() {
         return 1
     fi
     for field in "${!NOTIFY_CHANGES[@]}"; do
-        if [[ "${NOTIFY_CHANGES[$field]}" == *[[:cntrl:]]* ]]; then
+        if [ "$field" != HEADER ] && [[ "${NOTIFY_CHANGES[$field]}" == *[[:cntrl:]]* ]]; then
             ui_err '渠道配置包含控制字符，未保存。'
             return 1
         fi
         NOTIFY_VALUES[${prefix}_$field]=${NOTIFY_CHANGES[$field]}
     done
     if [ "$channel" = webhook ] && ! notify_header_valid "${NOTIFY_VALUES[WEBHOOK_HEADER]:-}"; then
-        ui_err '请求头无效。请输入一行「名称: 值」，媒体类型和传输长度由程序设置。'
+        ui_err $'请求头无效。请按「名称: 值」填写，值须非空且不含控制字符。\n禁用名称包括 Proxy-*、Host、Content-Type、Content-Length、Transfer-Encoding、Expect、Connection、Upgrade、Trailer、TE、Keep-Alive，大小写不限。'
         return 1
     fi
     if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then

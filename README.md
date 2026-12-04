@@ -383,7 +383,11 @@ sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发
 
 #### 通用 Webhook 请求
 
-从标准输入先读地址，再读取一条可选的 `名称: 值` 请求头，例如 `Authorization: Bearer …`。省略 `--header -` 会保留原值，给该参数输入空行可清除请求头。HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。
+从标准输入先读地址，再读取一条可选的 `名称: 值` 请求头，例如 `Authorization: Bearer …`。名称必须是 HTTP token，分隔符为冒号加空格，值须非空且不得含控制字符。值开头和内部允许空格。
+
+禁用的名称包括 `Proxy-*`、`Host`、`Content-Type`、`Content-Length`、`Transfer-Encoding`、`Expect`、`Connection`、`Upgrade`、`Trailer`、`TE`、`Keep-Alive`，不区分大小写。
+
+省略 `--header -` 或在菜单直接回车会保留原值。用 `--header -` 读取空行可清除请求头。HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。
 
 请求使用 `POST` 和 `Content-Type: application/json`。收到 HTTP 2xx 即记为送达，不跟随重定向。JSON 固定八个字段：`source`（`trafficcop-lite`）、`version`（NTC 版本）、`host`（通知机器名）、`event`（事件）、`level`（等级）、`title`（标题）、`text`（正文）、`time`（带时区的 ISO 8601 时间）。
 

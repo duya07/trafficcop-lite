@@ -173,7 +173,7 @@ test_ntc21_ui_telegram_groups_have_bold_gap() {
     TG_DISABLED=false; TG_CRON_NOTE=''; TG_CRON_FIXED=false; TG_WARN_INVALID=''; TG_TRAFFIC_READY=true
     out=$(COLUMNS=80 telegram_menu_render true) || return 1
     grep -Fq '<bold>设置' <<< "$out" || return 1
-    [[ "$out" == *$'阈值预警档位\n\n   <bold>操作'* ]] || return 1
+    [[ "$out" == *$'用量预警\n\n   <bold>操作'* ]] || return 1
     ! grep -Fq '<dim>操作' <<< "$out"
 }
 

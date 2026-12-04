@@ -5675,7 +5675,7 @@ test_tg20_menu_layout_no_color() {
     ! grep -Fq 'AAHsecret' <<< "$out" || return 1
     ! grep -Fq '1001234567890' <<< "$out" || return 1
     grep -Fq '80%、90%' <<< "$out" || return 1
-    for line in '   设置' '   操作' ' 1. 设置机器人与机器名' ' 2. 每日报告时间与时区' ' 3. 阈值预警档位' \
+    for line in '   设置' '   操作' ' 1. 设置机器人与机器名' ' 2. 日报时间与时区' ' 3. 用量预警' \
         ' 4. 发送测试消息' ' 5. 立即发送一次日报' ' 6. 停用通知' ' 0. 返回'; do
         grep -Fq -- "$line" <<< "$out" || return 1
     done
@@ -5737,7 +5737,7 @@ test_tg20_menu_loop_and_eof() {
 
     # 未配置：3 无效 → 提示；1 → 开始设置（之后是完整菜单）；0 → 返回。
     out=$(printf '%s\n' 3 1 '' 0 | telegram_menu 2>&1) || return 1
-    grep -Fq '无效选择' <<< "$out" || return 1
+    grep -Fq '请输入 0–2 的编号。' <<< "$out" || return 1
     grep -Fxq initial "$work/calls" || return 1
     grep -Fq ' 6. 停用通知' <<< "$out" || return 1
     ! grep -Fxq sync "$work/calls" || return 1
@@ -6162,11 +6162,11 @@ test_tg20_config_error_reasons() {
         DAILY_REPORT_TIME=08:00 REPORT_TIMEZONE=UTC MACHINE_NAME=node TG_DISABLED=maybe || return 1
     tg20_config_rejected 不支持的配置格式 CONFIG_FORMAT=plain-v9 BOT_TOKEN=123:abc || return 1
     out=$(COLUMNS=80 telegram_menu_render false < /dev/null 2>&1) || return 1
-    grep -Fq '现有配置不能用（不支持的配置格式：plain-v9）' <<< "$out" || return 1
+    grep -Fq '现在的配置用不了：不支持的配置格式：plain-v9。选 1 重新设置。' <<< "$out" || return 1
     TG_CONFIG_ERROR=还没有配置
     out=$(COLUMNS=80 telegram_menu_render false < /dev/null 2>&1) || return 1
     grep -Fq ' 1. 开始设置' <<< "$out" || return 1
-    ! grep -Fq '不能用' <<< "$out"
+    ! grep -Fq '现在的配置用不了' <<< "$out"
 }
 
 # B4：发送失败时 TG_SEND_ERROR 说明原因（DNS、网络、Token/Chat ID、超时、证书、意外响应），成功时清空；
@@ -6379,7 +6379,7 @@ test_tg20_setup_and_bot_flows_confirm_before_saving() {
         'locked enable_telegram_notifications' 'locked send_test_message' test-message)" ] || return 1
     [ "$TG_DISABLED" = false ] || return 1
     grep -Fq '格式不对：Token' "$work/out" || return 1
-    grep -Fq '格式不对：接收者' "$work/out" || return 1
+    grep -Fq '接收者格式不对：要填数字 Chat ID' "$work/out" || return 1
     grep -Fq 'Token 1234…cret · 接收者 1 个：-100…7890' "$work/out" || return 1
     ! grep -Fq 'AAHsecret' "$work/out" || return 1
     grep -Fq '08:30（UTC）' "$work/out" || return 1
@@ -6464,7 +6464,7 @@ test_tg20_schedule_and_warn_edits() {
     printf '%s\n' 21:30 '' y > "$work/input"
     edit_report_schedule < "$work/input" > "$work/out" 2>&1 || return 1
     [ "$(cat "$work/calls")" = 'write 21:30 UTC 80,90' ] || return 1
-    grep -Fq '每日报告时间已改为 21:30（UTC）' "$work/out" || return 1
+    grep -Fq '日报时间已改为 21:30（UTC）' "$work/out" || return 1
     grep -Fq '今天 21:30 发送' "$work/out" || return 1
     # 改到已经过去的时间、今天还没发：一分钟内补发。
     printf '%s\n' 9:00 '' y > "$work/input"
@@ -6500,12 +6500,12 @@ test_tg20_schedule_and_warn_edits() {
     printf '%s\n' '95，85 85' y > "$work/input"
     edit_warn_percents < "$work/input" > "$work/out" 2>&1 || return 1
     [ "$WARN_PERCENTS" = 85,95 ] || return 1
-    grep -Fq '阈值预警已改为：85%、95%' "$work/out" || return 1
+    grep -Fq '用量预警已改为：85%、95%' "$work/out" || return 1
     printf '%s\n' abc 0,50 off y > "$work/input"
     edit_warn_percents < "$work/input" > "$work/out" 2>&1 || return 1
     [ "$WARN_PERCENTS" = off ] || return 1
     [ "$(grep -c '格式不对' "$work/out")" = 2 ] || return 1
-    grep -Fq '阈值预警已改为：已关闭' "$work/out" || return 1
+    grep -Fq '用量预警已改为：已关闭' "$work/out" || return 1
     [ "$(tg20_count write "$work/calls")" = 2 ] || return 1
     printf '%s\n' 70 > "$work/input"
     rc=0

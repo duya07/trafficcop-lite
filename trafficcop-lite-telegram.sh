@@ -1533,8 +1533,8 @@ prompt_bot_settings() {
     NEW_MACHINE_NAME="${MACHINE_NAME:-}"
 
     while true; do
-        hint="Bot Token（向 @BotFather 申请）"
-        [ -z "$NEW_BOT_TOKEN" ] || hint+=" [当前 $(ntc_mask "$NEW_BOT_TOKEN")，回车保留]"
+        hint="Bot Token（在 Telegram 里找 @BotFather 建机器人后拿到，形如 123456789:AAH…）"
+        [ -z "$NEW_BOT_TOKEN" ] || hint+=" [当前 $(ntc_mask "$NEW_BOT_TOKEN")，回车不变]"
         ui_read answer "$hint" || return 1
         if [ -z "$answer" ]; then
             [ -z "$NEW_BOT_TOKEN" ] || break
@@ -1548,17 +1548,17 @@ prompt_bot_settings() {
     done
 
     while true; do
-        hint="接收者（最多 10 个数字 ID 或 @频道名，逗号或空格分隔）"
-        [ -z "$NEW_CHAT_ID" ] || hint+=" [当前 $(chat_ids_label "$NEW_CHAT_ID")，回车保留]"
+        hint="接收者（填 Chat ID 或 @频道名，最多 10 个，用逗号分开）"
+        [ -z "$NEW_CHAT_ID" ] || hint+=" [当前 $(chat_ids_label "$NEW_CHAT_ID")，回车不变]"
         ui_read answer "$hint" || return 1
         if [ -z "$answer" ]; then
             [ -z "$NEW_CHAT_ID" ] || break
-            ui_warn "Chat ID 不能为空。"
+            ui_warn "接收者不能为空。"
         elif normalized=$(normalize_chat_ids "$answer"); then
             NEW_CHAT_ID="$normalized"
             break
         else
-            ui_warn "格式不对：接收者请填最多 10 个数字 ID 或 @频道名，用逗号或空格分隔。"
+            ui_warn "接收者格式不对：要填数字 Chat ID（群组以 -100 开头）或 @频道名，最多 10 个。"
         fi
     done
 
@@ -1578,7 +1578,7 @@ prompt_report_schedule() {
     NEW_REPORT_TIME="${DAILY_REPORT_TIME:-$(notification_preference_default time)}"
     NEW_REPORT_TIMEZONE="${REPORT_TIMEZONE:-$(notification_preference_default timezone)}"
     while true; do
-        ui_read answer "每日报告时间（24 小时制 HH:MM）" "$NEW_REPORT_TIME" || return 1
+        ui_read answer "日报时间（24 小时制 HH:MM）" "$NEW_REPORT_TIME" || return 1
         if [[ "$answer" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
             hour=$((10#${BASH_REMATCH[1]}))
             minute=$((10#${BASH_REMATCH[2]}))
@@ -1590,12 +1590,12 @@ prompt_report_schedule() {
         ui_warn "时间格式不对，例如 08:00 或 21:30。"
     done
     while true; do
-        ui_read answer "报告时区（例如 Asia/Shanghai、UTC）" "$NEW_REPORT_TIMEZONE" || return 1
+        ui_read answer "日报时区（北京时间填 Asia/Shanghai，也可以填 UTC）" "$NEW_REPORT_TIMEZONE" || return 1
         if is_valid_timezone "$answer"; then
             NEW_REPORT_TIMEZONE="$answer"
             break
         fi
-        ui_warn "找不到时区「$answer」，请填 /usr/share/zoneinfo 下的名称，例如 Asia/Shanghai。"
+        ui_warn "没有「$answer」这个时区。北京时间填 Asia/Shanghai，其他地区可运行 timedatectl list-timezones 查。"
     done
 }
 
@@ -1604,7 +1604,7 @@ prompt_report_schedule() {
 initial_config() {
     local status=0
 
-    ui_title "设置 Telegram 通知" "回车使用方括号里的值"
+    ui_title "设置 Telegram 通知" "方括号里是当前值，直接回车就用它"
     if ! prompt_bot_settings || ! prompt_report_schedule; then
         ui_warn "已取消，配置未保存。"
         return 1
@@ -1613,8 +1613,8 @@ initial_config() {
     printf '\n'
     ui_kv "机器人" "Token $(ntc_mask "$NEW_BOT_TOKEN") · 接收者 $(chat_ids_label "$NEW_CHAT_ID")"
     ui_kv "机器名" "$NEW_MACHINE_NAME"
-    ui_kv "每日报告" "$NEW_REPORT_TIME（$NEW_REPORT_TIMEZONE）"
-    ui_kv "阈值预警" "$(warn_percents_label "$WARN_PERCENTS")（之后可在菜单里修改）"
+    ui_kv "日报" "$NEW_REPORT_TIME（$NEW_REPORT_TIMEZONE）"
+    ui_kv "用量预警" "$(warn_percents_label "$WARN_PERCENTS")（之后可在菜单里修改）"
     if ! ui_confirm "保存？" y; then
         ui_warn "已取消，配置未保存。"
         return 1
@@ -1646,7 +1646,7 @@ initial_config() {
 configure_bot() {
     local old_token="${BOT_TOKEN:-}" old_chat="${CHAT_IDS:-${CHAT_ID:-}}" old_name="${MACHINE_NAME:-}"
 
-    ui_title "设置机器人与机器名" "回车保留当前值"
+    ui_title "设置机器人与机器名" "回车不变"
     if ! prompt_bot_settings; then
         ui_warn "已取消，配置未改动。"
         return 1
@@ -1686,7 +1686,7 @@ configure_bot() {
 edit_report_schedule() {
     local old_time="${DAILY_REPORT_TIME:-}" old_zone="${REPORT_TIMEZONE:-}" today now_time last_sent
 
-    ui_title "每日报告时间与时区" "回车保留当前值"
+    ui_title "日报时间与时区" "回车不变"
     if ! prompt_report_schedule; then
         ui_warn "已取消，配置未改动。"
         return 1
@@ -1696,7 +1696,7 @@ edit_report_schedule() {
         return 0
     fi
     printf '\n'
-    ui_kv "每日报告" "$NEW_REPORT_TIME（$NEW_REPORT_TIMEZONE）"
+    ui_kv "日报" "$NEW_REPORT_TIME（$NEW_REPORT_TIMEZONE）"
     if ! ui_confirm "保存？" y; then
         ui_warn "已取消，配置未改动。"
         return 1
@@ -1709,7 +1709,7 @@ edit_report_schedule() {
         ui_err "保存失败：无法写入 $CONFIG_FILE，配置保持原样。"
         return 1
     fi
-    ui_ok "每日报告时间已改为 $DAILY_REPORT_TIME（$REPORT_TIMEZONE）。"
+    ui_ok "日报时间已改为 $DAILY_REPORT_TIME（$REPORT_TIMEZONE）。"
     if [ "${TG_DISABLED:-false}" = true ]; then
         ui_note "自动通知目前已停用，启用后才会按时发送。"
         return 0
@@ -1731,10 +1731,10 @@ edit_report_schedule() {
 edit_warn_percents() {
     local answer value current="${WARN_PERCENTS:-$(notification_preference_default warnings)}"
 
-    ui_title "阈值预警档位" "本期用量越过某档时推送一次，每期每档只发一次"
+    ui_title "用量预警" "本期用量越过某档时推送一次，每期每档只发一次"
     ui_note "填 1–99 的整数，用逗号分隔，例如 80,90；填 off 关闭预警。"
     while true; do
-        if ! ui_read answer "预警档位（%）" "$current"; then
+        if ! ui_read answer "用量预警（%）" "$current"; then
             ui_warn "已取消，配置未改动。"
             return 1
         fi
@@ -1748,7 +1748,7 @@ edit_warn_percents() {
         return 0
     fi
     printf '\n'
-    ui_kv "阈值预警" "$(warn_percents_label "$value")"
+    ui_kv "用量预警" "$(warn_percents_label "$value")"
     if ! ui_confirm "保存？" y; then
         ui_warn "已取消，配置未改动。"
         return 1
@@ -1759,7 +1759,7 @@ edit_warn_percents() {
         ui_err "保存失败：无法写入 $CONFIG_FILE，配置保持原样。"
         return 1
     fi
-    ui_ok "阈值预警已改为：$(warn_percents_label "$value")。"
+    ui_ok "用量预警已改为：$(warn_percents_label "$value")。"
 }
 
 # 菜单「启用通知 / 停用通知」：按当前状态二选一；停用需要确认（默认否）。
@@ -1768,7 +1768,7 @@ toggle_notifications() {
         run_with_telegram_lock enable_telegram_notifications
         return
     fi
-    ui_note "停用后不再自动推送限速、预警、日报和监控异常；配置保留，测试消息和立即日报仍可用。"
+    ui_note "停用后不再自动发送任何通知。设置会保留，测试消息和立即发日报还能用。"
     if ! ui_confirm "停用 Telegram 自动通知？" n; then
         ui_warn "已取消，通知保持启用。"
         return 1
@@ -1967,7 +1967,7 @@ notify_status() {
     local channel
     local -A NOTIFY_VALUES=()
     if ! read_notify_channels; then
-        ui_err '通知渠道配置无法读取，请确认文件归属与 0600 权限。'
+        ui_err '读不了通知渠道配置文件，可能是权限被改过。请用 root 运行 sudo ntc。'
         return 1
     fi
     for channel in "${NOTIFY_CHANNELS[@]}"; do notify_print_channel "$channel"; done
@@ -2026,9 +2026,9 @@ notify_save_channel() {
     fi
     if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then
         if [ "$channel" = webhook ]; then
-            ui_err '地址无效。Webhook 需要 HTTP 或 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+            ui_err "地址无效。Webhook 需要 HTTP 或 HTTPS 地址，且地址不能包含 \`用户名:密码@\` 这类登录信息、空白或换行。"
         else
-            ui_err '地址无效。该渠道需要 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+            ui_err "地址无效。该渠道需要 HTTPS 地址，且地址不能包含 \`用户名:密码@\` 这类登录信息、空白或换行。"
         fi
         return 1
     fi
@@ -2066,9 +2066,8 @@ notify_save_channel() {
         return 1
     fi
     if ! $ready && [ "$cron_state" != missing ] && ! remove_telegram_cron; then
-        local warning="配置已保存，但定时任务没有更新。请重试 ntc notify $channel --disable，或在该渠道菜单重选第 3 项（停用自动通知）。"
-        ui_warn "$warning"
-        log_cron "$warning"
+        ui_warn "配置已保存，但定时任务没有更新。运行 sudo ntc notify $channel --disable 再试一次，或在这个渠道菜单里再选一次 3 停用自动通知。"
+        log_cron "配置已保存，但定时任务没有更新。请重试 ntc notify $channel --disable，或在该渠道菜单重选第 3 项（停用自动通知）。"
         return 1
     fi
     notify_print_channel "$channel"
@@ -2372,7 +2371,7 @@ notify_test_channel() {
         ui_err "$label 测试失败（$NOTIFY_SEND_ERROR）。"
         return 1
     fi
-    ui_ok "$label 测试已发送。"
+    ui_ok "$label 测试消息已发出，平台返回成功。"
 }
 
 notify_menu_edit() {
@@ -2387,7 +2386,7 @@ notify_menu_edit() {
 }
 
 notify_channel_menu() {
-    local channel="$1" choice max=4 clear_hint='回车保留，输入 - 清除'
+    local channel="$1" choice max=4 clear_hint='回车不变，输入 - 清除'
     case "$channel" in
         feishu|dingtalk) max=6 ;;
         webhook) max=5 ;;
@@ -2395,7 +2394,7 @@ notify_channel_menu() {
     while true; do
         ui_title "$(notify_channel_label "$channel")"
         notify_status || true
-        if [ "$channel" = webhook ]; then ui_warn 'HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。'; fi
+        if [ "$channel" = webhook ]; then ui_warn 'http:// 地址不加密，地址里的密钥和消息内容可能被人看到。能用 https:// 就用 https://。'; fi
         ui_option 1 '设置地址' '隐藏输入'
         ui_option 2 '启用自动通知'
         ui_option 3 '停用自动通知'
@@ -2410,7 +2409,7 @@ notify_channel_menu() {
         ui_rule
         ui_option 0 '返回'
         ui_prompt "$max" choice || return 0
-        choice=$(ntc_int "$(ntc_trim "$choice")" 0 "$max") || { ui_warn "请输入 0–$max。"; continue; }
+        choice=$(ntc_int "$(ntc_trim "$choice")" 0 "$max") || { ui_warn "请输入 0–$max 的编号。"; continue; }
         case "$choice" in
             0) return 0 ;;
             1) notify_menu_edit "$channel" URL || true ;;
@@ -2441,7 +2440,7 @@ notify_menu() {
         ui_option 0 '返回'
         ui_prompt "$count" choice || return 0
         if ! choice=$(ntc_int "$(ntc_trim "$choice")" 0 "$count"); then
-            ui_warn "请输入 0–$count。"
+            ui_warn "请输入 0–$count 的编号。"
             continue
         fi
         [ "$choice" != 0 ] || return 0
@@ -2451,7 +2450,7 @@ notify_menu() {
 
 notify_usage() {
     printf '%s\n' '用法：ntc notify [status | test <渠道> | <渠道> [--url -] [--enable|--disable]]'
-    printf '%s\n' '渠道：wecom、feishu、dingtalk、webhook。'
+    printf '%s\n' '渠道：wecom（企业微信）、feishu（飞书）、dingtalk（钉钉）、webhook（通用 Webhook）。'
     printf '%s\n' '飞书和钉钉支持 --secret - 和 --keyword -。Webhook 支持 --header -，允许 HTTP 或 HTTPS。'
     printf '%s\n' '地址、密钥、关键词和请求头按参数次序从标准输入读取。'
 }
@@ -3078,7 +3077,7 @@ enable_telegram_notifications() {
         ntc_operation_log telegram-enable failure
         return 1
     fi
-    ui_ok "自动通知已启用：限速与解除、新周期、阈值预警、每日报告和监控异常会自动推送。"
+    ui_ok "自动通知已启用：限速与解除、新周期、用量预警、日报和监控异常会自动推送。"
     ntc_operation_log telegram-enable success
 }
 
@@ -3312,12 +3311,12 @@ telegram_menu_render() {
 
     if [ "${1:-false}" != true ]; then
         ui_title "Telegram 通知" "未配置"
-        ui_note "设置后自动推送：限速与解除、新周期开始、用量预警、每日流量报告、监控异常。"
+        ui_note "设置后会自动发送：限速和解除、新周期开始、用量预警、日报、监控出错。"
         if [ -n "${TG_CONFIG_ERROR:-}" ] && [ "${TG_CONFIG_ERROR:-}" != "还没有配置" ]; then
-            ui_warn "现有配置不能用（${TG_CONFIG_ERROR}），需要重新设置。"
+            ui_warn "现在的配置用不了：$TG_CONFIG_ERROR。选 1 重新设置。"
         fi
         printf '\n'
-        ui_option 1 "开始设置" "Bot Token、Chat ID、机器名、日报时间"
+        ui_option 1 "开始设置" "机器人、接收者、机器名、日报时间"
         ui_option 2 "其他通知渠道"
         ui_rule
         ui_option 0 "返回"
@@ -3333,12 +3332,12 @@ telegram_menu_render() {
     ui_kv "机器人" "Token $(ntc_mask "${BOT_TOKEN:-}") · 接收者 $(chat_ids_label)"
     ui_kv "机器名" "${MACHINE_NAME:-}"
     if [ "${WARN_PERCENTS:-off}" = off ]; then
-        ui_kv "预警档位" "已关闭"
+        ui_kv "用量预警" "已关闭"
     else
-        ui_kv "预警档位" "$(warn_percents_label "$WARN_PERCENTS")（每期每档推送一次）"
+        ui_kv "用量预警" "$(warn_percents_label "$WARN_PERCENTS")（每期每档推送一次）"
     fi
     if [ -n "${TG_WARN_INVALID:-}" ]; then
-        ui_warn "预警档位配置「${TG_WARN_INVALID}」无效，暂按 80%、90% 执行，请重新设置。"
+        ui_warn "用量预警的设置「$TG_WARN_INVALID」不对，暂时按 80%、90% 发。选 3 重新设置。"
     fi
     if [ -n "${TG_CRON_NOTE:-}" ]; then
         ui_warn "$TG_CRON_NOTE"
@@ -3347,13 +3346,13 @@ telegram_menu_render() {
         ui_note "定时任务缺失，打开菜单时已按「已启用」自动补建。"
     fi
     if [ "${TG_DISABLED:-false}" != true ] && [ "${TG_TRAFFIC_READY:-true}" != true ]; then
-        ui_note "流量监控还没有可用数据，日报和阈值预警要等监控正常运行后才会发送。"
+        ui_note "流量监控还没有数据，日报和用量预警要等有数据后才发。可在主菜单选 1 看状态。"
     fi
     printf '\n'
     printf '   %b%s%b\n' "$BOLD" "设置" "$NC"
     ui_option 1 "设置机器人与机器名"
-    ui_option 2 "每日报告时间与时区"
-    ui_option 3 "阈值预警档位"
+    ui_option 2 "日报时间与时区"
+    ui_option 3 "用量预警"
     printf '\n   %b%s%b\n' "$BOLD" "操作" "$NC"
     ui_option 4 "发送测试消息"
     ui_option 5 "立即发送一次日报" "不影响定时日报"
@@ -3395,7 +3394,7 @@ telegram_menu() {
             return 0
         fi
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 "$max"); then
-            ui_warn "无效选择，请输入 0–$max。"
+            ui_warn "请输入 0–$max 的编号。"
             sleep 1
             continue
         fi

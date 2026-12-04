@@ -557,7 +557,7 @@ test_ntc222_notify_webhook_header_is_private_and_validated() {
     if main --notify webhook --header 'X-NTC-Audit: inline' >/dev/null 2>&1; then return 1; fi
     if main --notify wecom --header - <<< 'X-NTC-Audit: x' >/dev/null 2>&1; then return 1; fi
     output=$(main <<< $'7\n4\n5\nX-NTC-Menu: synthetic-menu-value\n\n0\n0\n0') || return 1
-    [[ "$output" == *'HTTP 会明文传输'* && "$output" == *'设置自定义请求头'* && "$output" != *synthetic-menu-value* ]] || return 1
+    [[ "$output" == *'http:// 地址不加密'* && "$output" == *'设置自定义请求头'* && "$output" != *synthetic-menu-value* ]] || return 1
     [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WEBHOOK_HEADER)" = 'X-NTC-Menu: synthetic-menu-value' ] || return 1
     command rm -- "$CONFIG_FILE" || return 1
     output=$(main <<< $'2\n4\n0\n0\n0') || return 1
@@ -756,8 +756,8 @@ test_ntc223_notify_reports_saved_config_when_cron_fails() {
         [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WECOM_ENABLED)" = false ] || return 1
         [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WECOM_URL)" = 'https://fixture.invalid/wecom?key=synthetic-channel-value' ] || return 1
         [ "$(sha256sum "$WORK_DIR/crontab")" = "$before" ] || return 1
-        if [[ "$output" != *"$message"* || "$output" != *'ntc notify wecom --disable'* || "$output" != *'第 3 项'* ]] ||
-            ! grep -Fq "$message" "$CRON_LOG"; then
+        if [[ "$output" != *"$message"* || "$output" != *'sudo ntc notify wecom --disable'* || "$output" != *'再选一次 3 停用自动通知'* ]] ||
+            ! grep -Fq "$message。请重试 ntc notify wecom --disable，或在该渠道菜单重选第 3 项（停用自动通知）。" "$CRON_LOG"; then
             printf 'Surviving config write lacked the saved-state or repair diagnostic in %s\n' "$entry" >&2
             failed=1
         fi
@@ -793,7 +793,7 @@ test_ntc223_notify_optional_fields_can_be_cleared_from_menu() {
     before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
     output=$(main --notify <<< $'4\n5\n\n\n0\n2\n5\n\n\n6\n\n\n0\n3\n5\n\n\n6\n\n\n0\n0') || return 1
     [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" = "$before" ] || return 1
-    if [[ "$output" != *'回车保留，输入 - 清除'* ]]; then
+    if [[ "$output" != *'回车不变，输入 - 清除'* ]]; then
         printf '%s\n' 'Notification menu did not show the optional-field clear gesture' >&2
         failed=1
     fi

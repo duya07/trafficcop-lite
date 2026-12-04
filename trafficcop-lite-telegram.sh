@@ -2052,7 +2052,9 @@ notify_save_channel() {
         return 1
     fi
     if ! $ready && [ "$cron_state" != missing ] && ! remove_telegram_cron; then
-        ui_warn '配置已保存，未能移除残留通知定时任务。'
+        local warning="配置已保存，但定时任务没有更新。请重试 ntc notify $channel --disable，或在该渠道菜单重选第 3 项（停用自动通知）。"
+        ui_warn "$warning"
+        log_cron "$warning"
         return 1
     fi
     notify_print_channel "$channel"

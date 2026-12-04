@@ -725,3 +725,59 @@ test_ntc223_notify_enable_requires_address() {
 }
 
 run_test 'enabling notifications requires an address in CLI and menu' test_ntc223_notify_enable_requires_address
+
+test_ntc223_notify_reports_saved_config_when_cron_fails() {
+    local entry output before status failed=0
+    local message='配置已保存，但定时任务没有更新'
+    ntc222_notify_fixture || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    crontab() {
+        case "$#:${1:-}" in
+            1:-l) command cat "$WORK_DIR/crontab" ;;
+            1:*)
+                [ ! -e "$WORK_DIR/fail-cron-write" ] || return 73
+                command cp "$1" "$WORK_DIR/crontab"
+                ;;
+            *) return 90 ;;
+        esac
+    }
+    for entry in cli menu; do
+        ntc222_notify_configure_wecom || return 1
+        before=$(sha256sum "$WORK_DIR/crontab") || return 1
+        : > "$WORK_DIR/fail-cron-write"
+        : > "$CRON_LOG"
+        status=0
+        if [ "$entry" = cli ]; then
+            output=$(main --notify wecom --disable 2>&1) || status=$?
+            [ "$status" -eq 1 ] || return 1
+        else
+            output=$(main --notify <<< $'1\n3\n\n0\n0' 2>&1) || return 1
+        fi
+        [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WECOM_ENABLED)" = false ] || return 1
+        [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WECOM_URL)" = 'https://fixture.invalid/wecom?key=synthetic-channel-value' ] || return 1
+        [ "$(sha256sum "$WORK_DIR/crontab")" = "$before" ] || return 1
+        if [[ "$output" != *"$message"* || "$output" != *'ntc notify wecom --disable'* || "$output" != *'第 3 项'* ]] ||
+            ! grep -Fq "$message" "$CRON_LOG"; then
+            printf 'Surviving config write lacked the saved-state or repair diagnostic in %s\n' "$entry" >&2
+            failed=1
+        fi
+        command rm -- "$WORK_DIR/fail-cron-write" || return 1
+        if [ "$entry" = cli ]; then
+            main --notify wecom --disable >/dev/null || return 1
+        else
+            main --notify <<< $'1\n3\n\n0\n0' >/dev/null || return 1
+        fi
+        [ "$(command cat "$WORK_DIR/crontab")" = '# fixture user task' ] || return 1
+    done
+
+    # Failure to create cron before enabling is still a pre-save failure.
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+    : > "$WORK_DIR/fail-cron-write"
+    status=0
+    output=$(main --notify wecom --enable 2>&1) || status=$?
+    [ "$status" -eq 1 ] && [[ "$output" == *'通知渠道未保存'* && "$output" != *"$message"* ]] || return 1
+    [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" = "$before" ] || return 1
+    return "$failed"
+}
+
+run_test 'a saved notification configuration reports cron failure and permits retry' test_ntc223_notify_reports_saved_config_when_cron_fails

@@ -3638,7 +3638,8 @@ test_tc_recovery_menu_requires_confirm_only_for_conflict() {
         echo 'TC_SELF_CHECK=OK INTERFACE=eth0 MODEL=traffic-tools-unified-htb-v1'
     }
     healthy_output=$(manage_tc_recovery <<< '1') || return 1
-    grep -Fq '当前 TC 状态正常，无需强制重建。' <<< "$healthy_output" || return 1
+    grep -Fq '限速冲突与开机恢复' <<< "$healthy_output" || return 1
+    grep -Fq '限速规则正常，不需要重建。' <<< "$healthy_output" || return 1
     ! grep -Fq 'TAKEOVER_WARNING' <<< "$healthy_output" || return 1
     ! grep -Fq 'RECOVERY_CALLED' <<< "$healthy_output" || return 1
 
@@ -3652,8 +3653,8 @@ test_tc_recovery_menu_requires_confirm_only_for_conflict() {
     run_tc_self_check() {
         echo 'TC_SELF_CHECK=OK INTERFACE=eth0 MODEL=traffic-tools-unified-htb-v1'
     }
-    automatic_output=$(manage_tc_recovery <<< $'3\nNO') || return 1
-    grep -Fq '规则正常或当前没有需要恢复的规则时，不会修改 TC。' <<< "$automatic_output" || return 1
+    automatic_output=$(COLUMNS=120 manage_tc_recovery <<< $'3\nNO') || return 1
+    grep -Fq '规则正常或本来就没有规则时，不做任何修改。' <<< "$automatic_output" || return 1
     ! grep -Fq 'TAKEOVER_WARNING' <<< "$automatic_output" || return 1
     ! grep -Fq 'AUTO_RECOVERY_ENABLED' <<< "$automatic_output"
 }

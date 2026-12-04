@@ -779,7 +779,7 @@ dependency_report() {
     command -v dpkg-query >/dev/null 2>&1 || {
         dependency_error '完整依赖账本管理支持 Debian/Ubuntu；其他系统使用原有安装适配。'; return 2;
     }
-    printf '依赖检测（命令与运行库实际可用性）：\n'
+    printf '依赖检查：\n'
     dependency_no_pending || broken=1
     while IFS='|' read -r package tools description; do
         [ -n "$package" ] || continue
@@ -797,7 +797,7 @@ dependency_report() {
         elif [ "$status" -eq 3 ] && dependency_installed "$package"; then
             printf '  [待复检] %s：先安装 Python 3，再验证运行库。\n' "$package"
         elif dependency_installed "$package"; then
-            printf '  [异常] %s：包已安装，但命令或运行库不可用；请检查 PATH 或修复软件包。\n' "$package"
+            printf '  [异常] %s：已安装但用不了，可以选 2 重新安装试试。\n' "$package"
             broken=1
         else
             printf '  [缺失] %s%s\n' "$package" "${description:+：$description}"
@@ -900,7 +900,7 @@ dependency_install_missing() (
     [ "${#DEPENDENCY_MISSING_PACKAGES[@]}" -gt 0 ] || { printf '依赖全部可用，无需安装；原有包不会记为新增。\n'; return 0; }
     printf '仅安装缺失项：\n'; printf '  %s\n' "${DEPENDENCY_MISSING_PACKAGES[@]}"
     if [ "$assume_yes" != true ]; then
-        read -r -p '确认安装？[y/yes，默认 n]：' answer || return 1
+        read -r -p '确认安装？ [y/N]: ' answer || return 1
         case "${answer,,}" in y|yes) ;; *) printf '安装已取消。\n'; return 1 ;; esac
     fi
     dependency_prepare_state || return 1
@@ -982,7 +982,7 @@ dependency_install_missing() (
         return 1
     fi
     dependency_audit dependency_install 0
-    printf '依赖安装并复检完成；已有依赖的归属保持不变。\n'
+    printf '软件包已装好并检查通过。\n'
 )
 
 dependency_protected() {
@@ -1027,7 +1027,7 @@ dependency_remove() (
     owned=$(dependency_read_owned) || return 1
     if [ "$scope" = all ]; then
         candidates=$(printf '%s\n%s\n' "$(dependency_manifest all | cut -d '|' -f1)" "$owned" | sed '/^$/d' | LC_ALL=C sort -u)
-        printf '已选择全部相关依赖，包括安装前已有的包；系统基础包和另一脚本仍使用的包仍会保留。\n'
+        printf '会卸载 NTC 用到的全部软件包，包括安装 NTC 之前就有的；系统必需的包和 Dog 还在用的包不会卸载。\n'
     else
         candidates="$owned"
         printf '卸载范围：仅本脚本新增并记录的依赖。\n'
@@ -1098,9 +1098,9 @@ dependency_remove() (
         removals+=("$package")
     done < <(printf '%s\n' "$plan" | awk '$1 == "Remv" {print $2}')
     [ "${#removals[@]}" -gt 0 ] || { printf '卸载计划为空，未改动软件包。\n'; return 0; }
-    printf '本次将删除以下依赖，不执行 autoremove/purge：\n'; printf '  %s\n' "${removals[@]}"
+    printf '将卸载下面这些软件包（只卸载它们本身，不顺带清理别的包）：\n'; printf '  %s\n' "${removals[@]}"
     if [ "$assume_yes" != true ]; then
-        read -r -p '确认卸载上述依赖？[y/yes，默认 n]：' answer || return 0
+        read -r -p '确认卸载这些软件包？ [y/N]: ' answer || return 0
         case "${answer,,}" in y|yes) ;; *) printf '卸载已取消。\n'; return 0 ;; esac
     fi
     stage=$(mktemp -d "$DEPENDENCY_STATE_DIR/.uninstall.XXXXXX") || return 1
@@ -1146,28 +1146,30 @@ dependency_cli() {
 dependency_menu() {
     local choice scope
     while true; do
-        ui_title '依赖检测、安装与卸载'
+        ui_title '依赖管理'
         dependency_report all || true
         printf '\n'
         ui_option 1 '检测全部依赖（只读）'
         ui_option 2 '仅安装缺失依赖'
-        ui_option 3 '查看本脚本新增包账本'
+        ui_option 3 '查看 NTC 新装了哪些软件包'
         ui_option 4 '卸载依赖'
         ui_rule
         ui_option 0 '返回'
-        read -r -p '请选择 [0-4]：' choice || return 0
+        ui_prompt 4 choice || return 0
         case "$choice" in
             1) dependency_report all || true ;;
             2) dependency_install_missing false all || true ;;
             3) dependency_read_owned || true; printf '账本位置：%s/installed-packages\n' "$DEPENDENCY_STATE_DIR" ;;
             4)
-                read -r -p '范围：1 仅本脚本新增（默认），2 全部相关，0 取消：' scope || return 0
-                case "$scope" in ''|1) dependency_remove owned false || true ;; 2) dependency_remove all false || true ;; 0) ;; *) printf '无效范围。\n' ;; esac
+                ui_note '1 只卸载安装 NTC 时新装的软件包'
+                ui_note '2 卸载 NTC 用到的全部软件包（其他程序可能也在用）'
+                read -r -p '请选择 [0-2]，回车选 1: ' scope || return 0
+                case "$scope" in ''|1) dependency_remove owned false || true ;; 2) dependency_remove all false || true ;; 0) ;; *) printf '请输入 0、1 或 2。\n' ;; esac
                 ;;
             0) return 0 ;;
-            *) printf '无效选择。\n' ;;
+            *) printf '请输入 0–4 的编号。\n' ;;
         esac
-        read -r -p '按回车返回依赖管理...' choice || return 0
+        read -r -p '按回车返回…' choice || return 0
     done
 }
 

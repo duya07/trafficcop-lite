@@ -891,7 +891,7 @@ dependency_report() {
     command -v dpkg-query >/dev/null 2>&1 || {
         dependency_error '完整依赖账本管理支持 Debian/Ubuntu；其他系统使用原有安装适配。'; return 2;
     }
-    printf '依赖检测（命令与运行库实际可用性）：\n'
+    printf '依赖检查：\n'
     dependency_no_pending || broken=1
     while IFS='|' read -r package tools description; do
         [ -n "$package" ] || continue
@@ -909,7 +909,7 @@ dependency_report() {
         elif [ "$status" -eq 3 ] && dependency_installed "$package"; then
             printf '  [待复检] %s：先安装 Python 3，再验证运行库。\n' "$package"
         elif dependency_installed "$package"; then
-            printf '  [异常] %s：包已安装，但命令或运行库不可用；请检查 PATH 或修复软件包。\n' "$package"
+            printf '  [异常] %s：已安装但用不了，可以选 2 重新安装试试。\n' "$package"
             broken=1
         else
             printf '  [缺失] %s%s\n' "$package" "${description:+：$description}"
@@ -1012,7 +1012,7 @@ dependency_install_missing() (
     [ "${#DEPENDENCY_MISSING_PACKAGES[@]}" -gt 0 ] || { printf '依赖全部可用，无需安装；原有包不会记为新增。\n'; return 0; }
     printf '仅安装缺失项：\n'; printf '  %s\n' "${DEPENDENCY_MISSING_PACKAGES[@]}"
     if [ "$assume_yes" != true ]; then
-        read -r -p '确认安装？[y/yes，默认 n]：' answer || return 1
+        read -r -p '确认安装？ [y/N]: ' answer || return 1
         case "${answer,,}" in y|yes) ;; *) printf '安装已取消。\n'; return 1 ;; esac
     fi
     dependency_prepare_state || return 1
@@ -1094,7 +1094,7 @@ dependency_install_missing() (
         return 1
     fi
     dependency_audit dependency_install 0
-    printf '依赖安装并复检完成；已有依赖的归属保持不变。\n'
+    printf '软件包已装好并检查通过。\n'
 )
 
 dependency_protected() {
@@ -1139,7 +1139,7 @@ dependency_remove() (
     owned=$(dependency_read_owned) || return 1
     if [ "$scope" = all ]; then
         candidates=$(printf '%s\n%s\n' "$(dependency_manifest all | cut -d '|' -f1)" "$owned" | sed '/^$/d' | LC_ALL=C sort -u)
-        printf '已选择全部相关依赖，包括安装前已有的包；系统基础包和另一脚本仍使用的包仍会保留。\n'
+        printf '会卸载 NTC 用到的全部软件包，包括安装 NTC 之前就有的；系统必需的包和 Dog 还在用的包不会卸载。\n'
     else
         candidates="$owned"
         printf '卸载范围：仅本脚本新增并记录的依赖。\n'
@@ -1210,9 +1210,9 @@ dependency_remove() (
         removals+=("$package")
     done < <(printf '%s\n' "$plan" | awk '$1 == "Remv" {print $2}')
     [ "${#removals[@]}" -gt 0 ] || { printf '卸载计划为空，未改动软件包。\n'; return 0; }
-    printf '本次将删除以下依赖，不执行 autoremove/purge：\n'; printf '  %s\n' "${removals[@]}"
+    printf '将卸载下面这些软件包（只卸载它们本身，不顺带清理别的包）：\n'; printf '  %s\n' "${removals[@]}"
     if [ "$assume_yes" != true ]; then
-        read -r -p '确认卸载上述依赖？[y/yes，默认 n]：' answer || return 0
+        read -r -p '确认卸载这些软件包？ [y/N]: ' answer || return 0
         case "${answer,,}" in y|yes) ;; *) printf '卸载已取消。\n'; return 0 ;; esac
     fi
     stage=$(mktemp -d "$DEPENDENCY_STATE_DIR/.uninstall.XXXXXX") || return 1
@@ -1258,28 +1258,30 @@ dependency_cli() {
 dependency_menu() {
     local choice scope
     while true; do
-        ui_title '依赖检测、安装与卸载'
+        ui_title '依赖管理'
         dependency_report all || true
         printf '\n'
         ui_option 1 '检测全部依赖（只读）'
         ui_option 2 '仅安装缺失依赖'
-        ui_option 3 '查看本脚本新增包账本'
+        ui_option 3 '查看 NTC 新装了哪些软件包'
         ui_option 4 '卸载依赖'
         ui_rule
         ui_option 0 '返回'
-        read -r -p '请选择 [0-4]：' choice || return 0
+        ui_prompt 4 choice || return 0
         case "$choice" in
             1) dependency_report all || true ;;
             2) dependency_install_missing false all || true ;;
             3) dependency_read_owned || true; printf '账本位置：%s/installed-packages\n' "$DEPENDENCY_STATE_DIR" ;;
             4)
-                read -r -p '范围：1 仅本脚本新增（默认），2 全部相关，0 取消：' scope || return 0
-                case "$scope" in ''|1) dependency_remove owned false || true ;; 2) dependency_remove all false || true ;; 0) ;; *) printf '无效范围。\n' ;; esac
+                ui_note '1 只卸载安装 NTC 时新装的软件包'
+                ui_note '2 卸载 NTC 用到的全部软件包（其他程序可能也在用）'
+                read -r -p '请选择 [0-2]，回车选 1: ' scope || return 0
+                case "$scope" in ''|1) dependency_remove owned false || true ;; 2) dependency_remove all false || true ;; 0) ;; *) printf '请输入 0、1 或 2。\n' ;; esac
                 ;;
             0) return 0 ;;
-            *) printf '无效选择。\n' ;;
+            *) printf '请输入 0–4 的编号。\n' ;;
         esac
-        read -r -p '按回车返回依赖管理...' choice || return 0
+        read -r -p '按回车返回…' choice || return 0
     done
 }
 
@@ -1329,7 +1331,7 @@ dependency_install_for_host() {
     dependency_non_apt_report "$manager" && return 0
     printf '仅安装缺失项：%s\n' "${DEPENDENCY_MISSING_PACKAGES[*]}"
     if [ "$yes" != true ]; then
-        read -r -p '确认安装？[y/yes，默认 n]：' answer || return 1
+        read -r -p '确认安装？ [y/N]: ' answer || return 1
         case "${answer,,}" in y|yes) ;; *) printf '安装已取消。\n'; return 1 ;; esac
     fi
     [ "$EUID" -eq 0 ] || { dependency_error '安装需要 root。'; return 1; }
@@ -1360,14 +1362,14 @@ dependency_host_menu() {
     manager=$(dependency_package_manager) || { dependency_error '未识别支持的包管理器。'; return 1; }
     if [ "$manager" = apt-get ]; then dependency_menu; return $?; fi
     while true; do
-        ui_title '依赖检测与安装'
+        ui_title '依赖管理'
         dependency_non_apt_report "$manager" || true
         printf '\n'
         ui_option 1 '仅安装缺失依赖'
         ui_rule
         ui_option 0 '返回'
-        read -r -p '请选择 [0-1]：' choice || return 0
-        case "$choice" in 1) dependency_install_for_host false || true ;; 0) return 0 ;; *) printf '无效选择。\n' ;; esac
+        ui_prompt 1 choice || return 0
+        case "$choice" in 1) dependency_install_for_host false || true ;; 0) return 0 ;; *) printf '请输入 0–1 的编号。\n' ;; esac
     done
 }
 
@@ -2117,9 +2119,9 @@ update_scripts_locked() {
     UPDATE_NEW_VERSION=""
 
     ensure_work_dir
-    echo -e "${CYAN}正在更新 TrafficCop-Lite 脚本...${NC}"
-    echo -e "${CYAN}更新源:${NC} $update_base"
-    echo -e "${YELLOW}仅覆盖脚本文件；配置、日志、crontab 不会被覆盖。${NC}"
+    echo -e "${CYAN}正在更新 NTC…${NC}"
+    echo -e "${CYAN}下载地址：${NC} $update_base"
+    echo -e "${YELLOW}只替换脚本，配置、日志和定时任务都保留。${NC}"
     echo ""
 
     local sums_file="$WORK_DIR/.SHA256SUMS.new.$$"
@@ -2187,7 +2189,11 @@ update_scripts_locked() {
         # 脚本本体已校验通过；共享恢复文件写不进去只影响开机自动恢复，不能把更新判为失败（L2）。
         install_tc_recovery_service_files || ui_warn "共享 TC 自动恢复文件未能更新，开机自动恢复可能暂不可用。"
         echo ""
-        echo -e "${GREEN}当前已是最新版本：${UPDATE_NEW_VERSION:-未知}${NC}"
+        if [ -n "$UPDATE_NEW_VERSION" ]; then
+            ui_ok "已经是最新版本 $UPDATE_NEW_VERSION。"
+        else
+            ui_ok "已经是最新版本。"
+        fi
         ntc_operation_log update unchanged
         return 0
     fi
@@ -2764,15 +2770,15 @@ view_logs() {
     while true; do
         menu_clear
         ui_title "查看日志"
-        ui_option 1 "事件日志" "限速与解除、新周期、错误；正常时每小时一条"
+        ui_option 1 "事件日志" "限速、解除、新周期和错误，平时每小时记一条状态"
         ui_option 2 "Telegram 通知日志"
         ui_option 3 "操作记录" "安装、更新、配置、启停"
-        ui_option 4 "NTC 定时任务"
+        ui_option 4 "定时任务" "看 NTC 装了哪些定时检查"
         ui_rule
         ui_option 0 返回
         ui_prompt 4 choice || return 0
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 4); then
-            ui_warn "无效选择，请输入 0–4。"
+            ui_warn "请输入 0–4 的编号。"
             sleep 1
             continue
         fi
@@ -2782,9 +2788,9 @@ view_logs() {
             2) show_logs_cli telegram ;;
             3) show_logs_cli operations ;;
             4)
-                ui_title "NTC 定时任务"
+                ui_title "定时任务"
                 if ! cron=$(read_current_crontab 2>/dev/null); then
-                    ui_warn "无法读取 root crontab。"
+                    ui_warn "读不到定时任务列表，请用 sudo 运行。"
                 elif ! awk -v d="$WORK_DIR/" 'index($0, d)' <<< "$cron" | grep .; then
                     ui_note "没有 NTC 的定时任务。"
                 fi
@@ -2799,16 +2805,16 @@ choose_update_base() {
     {
         ui_title "更新 NTC" "当前版本 $SCRIPT_VERSION"
         ui_option 1 "直连 GitHub"
-        ui_option 2 "国内优先" "经 gh-proxy 镜像"
+        ui_option 2 "国内优先" "通过 gh-proxy 镜像下载，直连 GitHub 慢时用"
         ui_rule
         ui_option 0 返回
     } >&2
     # 读到 EOF 视为取消（1.x 会当作直连继续更新）。
-    ui_prompt 2 choice "回车=1" || { printf '\n' >&2; return 1; }
+    read -r -p " 请选择 [0–2]，回车选 1: " choice || { printf '\n' >&2; return 1; }
     choice=$(ntc_trim "$choice")
     [ -n "$choice" ] || choice=1
     if ! n=$(ntc_int "$choice" 0 2); then
-        ui_warn "无效选择。" >&2
+        ui_warn "请输入 0–2 的编号。" >&2
         return 1
     fi
     case "$n" in
@@ -2840,39 +2846,35 @@ ntc_tc_status_label() {
     local status_output=""
     status_output=$(run_tc_self_check 2>/dev/null || true)
     case "$status_output" in
-        *"TC_SELF_CHECK=OK"*"MODEL=absent"*) echo "未限速（没有 Dog/NTC 的 TC 规则）" ;;
+        *"TC_SELF_CHECK=OK"*"MODEL=absent"*) echo "没有限速规则" ;;
         *"TC_SELF_CHECK=OK"*) echo "正常" ;;
-        *"TC_SELF_CHECK=CONFLICT"*) echo "冲突（有外部或未知的 TC 配置）" ;;
-        *"TC_SELF_CHECK=DRIFT"*) echo "异常（Dog/NTC 自己的规则已失效）" ;;
+        *"TC_SELF_CHECK=CONFLICT"*) echo "有冲突：网卡上有其他程序的限速配置" ;;
+        *"TC_SELF_CHECK=DRIFT"*) echo "异常：Dog 或 NTC 的规则失效了" ;;
         *) echo "无法检测" ;;
     esac
 }
 
 show_tc_takeover_warning() {
-    ui_err "当前 TC 配置可能已被其他程序修改。"
-    printf '%s\n' "  继续会删除当前冲突的 TC/qdisc 配置，只重新建立 Dog/NTC 自己管理的规则；" \
-        "  其他程序创建的 TC 配置不会保留。"
-    ui_warn "如果其他 TC 管理脚本或服务还在，它们下次启动时仍可能覆盖 Dog/NTC，建议先卸载或停用。"
+    ui_err "继续会删除现在冲突的限速配置，只重建 Dog 和 NTC 自己的规则。其他程序设置的限速不会保留。"
+    ui_warn "如果那个程序还在运行，它下次启动时可能又覆盖这里的规则。建议先卸载或停用它。"
 }
 
 show_tc_auto_recovery_notice() {
-    printf '%s\n' "  开启后，开机网络就绪时会检查一次 Dog/NTC 的 TC 规则：" \
-        "  规则正常或当前没有需要恢复的规则时，不会修改 TC。" \
-        "  只有默认 qdisc 缺失、或已识别的 Dog/NTC 统一层级失效时，才按现有状态重建；" \
-        "  遇到外部或未知的 root qdisc 时不会自动接管，须在「TC 冲突处理 / 自动恢复」里手动确认。"
+    ui_note "开启后，每次开机联网时检查 Dog 和 NTC 的限速规则。规则正常或本来就没有规则时，不做任何修改。"
+    ui_note "只在网卡上没有别的限速配置时补回规则；发现其他程序的配置不会删除，需要你在这里手动重建。"
 }
 
 confirm_enable_tc_auto_recovery() {
     show_tc_auto_recovery_notice
     printf '\n'
-    if ! ui_confirm "启用开机自动恢复？" n; then
-        ui_note "未启用。"
+    if ! ui_confirm "开启开机恢复？" n; then
+        ui_note "已取消，没有改动。"
         return 0
     fi
     if enable_tc_auto_recovery; then
-        ui_ok "开机自动恢复已启用。"
+        ui_ok "开机恢复已开启。"
     else
-        ui_err "开机自动恢复启用失败。"
+        ui_err "开机恢复没有开启成功。"
         return 1
     fi
 }
@@ -2886,9 +2888,9 @@ tc_recovery_action() {
             case "$status_kind" in
                 ok|idle)
                     if [ "$status_kind" = ok ]; then
-                        ui_ok "当前 TC 状态正常，无需强制重建。"
+                        ui_ok "限速规则正常，不需要重建。"
                     else
-                        ui_note "当前没有需要恢复的 Dog/NTC TC 规则。"
+                        ui_note "Dog 和 NTC 现在都没有设置限速，不需要重建。"
                     fi
                     if [ "$choice" = 2 ]; then
                         printf '\n'
@@ -2898,31 +2900,31 @@ tc_recovery_action() {
                 conflict)
                     show_tc_takeover_warning
                     printf '\n'
-                    if ! read -r -p " 确认接管并重建请输入 REBUILD: " confirm || [ "$confirm" != REBUILD ]; then
+                    if ! read -r -p " 输入 REBUILD 确认重建，其他输入会取消: " confirm || [ "$confirm" != REBUILD ]; then
                         printf '\n'
-                        ui_note "已取消。"
+                        ui_note "已取消，没有改动。"
                     elif run_shared_tc_recovery --manual; then
-                        ui_ok "TC 检测/重建完成。"
+                        ui_ok "限速规则已检查并重建。"
                         if [ "$choice" = 2 ]; then
                             if enable_tc_auto_recovery; then
-                                ui_ok "开机自动恢复已启用。"
+                                ui_ok "开机恢复已开启。"
                             else
-                                ui_err "TC 已重建，但开机自动恢复启用失败。"
+                                ui_err "限速规则已重建，但开机恢复没有开启成功。"
                             fi
                         fi
                     else
-                        ui_err "TC 重建失败，请运行 sudo ntc self-check 查看详情。"
+                        ui_err "重建失败。运行 sudo ntc self-check 查看原因。"
                     fi
                     ;;
-                *) ui_err "无法确认当前 TC 状态，未修改 qdisc。请先运行 sudo ntc self-check。" ;;
+                *) ui_err "无法确认网卡上的限速状态，没有做任何修改。请先运行 sudo ntc self-check。" ;;
             esac
             ;;
         3) confirm_enable_tc_auto_recovery || true ;;
         4)
             if disable_tc_auto_recovery; then
-                ui_ok "开机自动恢复已关闭。"
+                ui_ok "开机恢复已关闭。"
             else
-                ui_err "开机自动恢复关闭失败；现有启用状态未被确认改变。"
+                ui_err "关闭开机恢复失败，它可能还是开启的。"
             fi
             ;;
     esac
@@ -2932,20 +2934,20 @@ manage_tc_recovery() {
     local choice n
     while true; do
         menu_clear
-        ui_title "TC 冲突处理 / 自动恢复"
-        ui_kv "TC 状态" "$(ntc_tc_status_label)"
-        ui_kv "自动恢复" "$(tc_auto_recovery_state)"
-        ui_note "自动恢复是一个 systemd oneshot 服务，开机网络就绪后执行一次（与 Port Traffic Dog 共用）。"
+        ui_title "限速冲突与开机恢复"
+        ui_kv "限速规则" "$(ntc_tc_status_label)"
+        ui_kv "开机恢复" "$(tc_auto_recovery_state)"
+        ui_note "开机恢复和 Dog 共用，在哪边开启都一样。"
         printf '\n'
-        ui_option 1 "检测并按需重建 Dog/NTC 规则"
-        ui_option 2 "检测并按需重建，同时启用开机自动恢复"
-        ui_option 3 "启用开机自动恢复"
-        ui_option 4 "关闭开机自动恢复"
+        ui_option 1 "检查限速规则，需要时重建"
+        ui_option 2 "检查并重建，同时开启开机恢复"
+        ui_option 3 "开启开机恢复"
+        ui_option 4 "关闭开机恢复"
         ui_rule
         ui_option 0 返回
         ui_prompt 4 choice || return 0
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 4); then
-            ui_warn "无效选择，请输入 0–4。"
+            ui_warn "请输入 0–4 的编号。"
             sleep 1
             continue
         fi
@@ -3019,16 +3021,18 @@ uninstall_lite() {
 uninstall_lite_locked() {
     local confirm="" keep_backup="" backup_dir="" cancel_unowned="" status=0
     ui_title "卸载 NTC"
-    ui_note "会删除：$WORK_DIR（可先备份）、NTC 的定时任务、限速规则和它安排的关机、快捷命令 ntc。"
-    ui_note "不会卸载 vnstat、jq、bc 等系统软件包（之后可在依赖管理里处理）。"
+    ui_note "会删除："
+    ui_note "- 安装目录 $WORK_DIR（下一步可以先备份配置和日志）"
+    ui_note "- NTC 的定时任务、限速规则、NTC 安排的关机和 ntc 命令"
+    ui_note "安装时装的软件包（vnstat、jq、bc 等）会保留，不需要的话之后可以在依赖管理里卸载。"
     printf '\n'
-    if ! read -r -p " 确认卸载请输入 UNINSTALL: " confirm || [ "$confirm" != UNINSTALL ]; then
+    if ! read -r -p " 输入 UNINSTALL 确认卸载，其他输入会取消: " confirm || [ "$confirm" != UNINSTALL ]; then
         printf '\n'
         ui_note "已取消卸载。"
         return 1
     fi
     if [ -d "$WORK_DIR" ]; then
-        if ! read -r -p " 删除前先备份配置和日志？[Y/n]: " keep_backup; then
+        if ! read -r -p " 删除前先备份配置和日志？ [Y/n] " keep_backup; then
             printf '\n'
             ui_note "已取消卸载。"
             return 1
@@ -3040,7 +3044,7 @@ uninstall_lite_locked() {
     LITE_UNOWNED_SHUTDOWN_ANSWER=n
     if [ ! -f "$SHUTDOWN_STATE_FILE" ] && grep -q '^LIMIT_MODE=shutdown' "$WORK_DIR/traffic_monitor_config.txt" 2>/dev/null \
         && lite_has_pending_shutdown; then
-        ui_warn "系统里有一个计划关机，NTC 没有它的记录（可能是旧版本或其他程序安排的）。"
+        ui_warn "系统里排着一次关机，但不是这个版本的 NTC 安排的（可能是旧版本或别的程序）。"
         if ! read -r -p " 卸载时一并取消这个计划关机？[y/N]: " cancel_unowned; then
             printf '\n'
             ui_note "已取消卸载。"
@@ -3110,7 +3114,7 @@ uninstall_interactive() {
         return 1
     fi
     printf '\n'
-    if [ -t 0 ] && ui_confirm "要进入依赖管理，卸载 NTC 安装的软件包吗？" n; then
+    if [ -t 0 ] && ui_confirm "要打开依赖管理吗？在那里可以卸载 NTC 装的软件包。" n; then
         dependency_host_menu || true
     fi
     return 0
@@ -3135,11 +3139,11 @@ show_usage() {
     cat <<EOF
 TrafficCop Lite（NTC）v$SCRIPT_VERSION：按月/季/年统计整机流量，超额后整机限速或关机。
 
-用法: sudo ntc [命令]
+用法：sudo ntc [命令]
 
   （无命令）                 打开菜单
-  status [--json]            状态：用量、阈值、预测、执行状态、TC、定时任务、Telegram
-  explain [--json]           只读解释当前用量、统计口径与执行判定
+  status [--json]            查看用量、触发线、预计、限速和通知状态
+  explain [--json]           解释为什么限速或不限速
   check                      立即检查一次（与每分钟的定时检查相同）
   config                     配置向导
   config show                显示当前配置
@@ -3147,19 +3151,17 @@ TrafficCop Lite（NTC）v$SCRIPT_VERSION：按月/季/年统计整机流量，�
   pause | resume             暂停 / 恢复限制（流量照常统计）
   grace <分钟>               宽限一段时间，期间只统计、不限速
   enable | disable           启用 / 停用流量监控
-  logs [events|telegram|operations]   查看日志
+  logs [all|events|telegram|operations]   查看日志
   telegram test|report       发送测试消息 / 立即发送一次日报
   telegram recipients "ID1,ID2"  设置最多 10 个通知接收者
-  notify [status|test|渠道]     配置或检查其他通知渠道
+  notify [status|test|wecom|feishu|dingtalk|webhook]  配置或检查其他通知渠道
   update [--mirror]          更新 NTC（--mirror 走国内镜像）
   uninstall                  卸载 NTC
   self-check [网卡]          只读检查 TC 状态
   version                    显示各组件版本
   help                       显示本帮助
 
-旧参数仍可用：--install [--yes]、--update、--uninstall、--stop、--logs [类型]、--config、
---self-check [网卡]、--recover-tc [--auto|--manual]、
---dependencies check|install [--yes]|remove [--all] [--yes]|owned
+旧参数仍可用（见 README）：--install、--update、--uninstall、--stop、--logs、--config、--self-check、--recover-tc、--dependencies
 EOF
 }
 

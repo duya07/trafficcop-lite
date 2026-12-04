@@ -138,20 +138,20 @@ sudo ntc
 | 3 限制执行 | 宽限、暂停、恢复、立即解除当前限速、开机宽限、停用/启用流量监控、从停用前的备份恢复、详细状态 |
 | 4 Telegram 通知 | 机器人、日报时间、预警档位、测试消息、立即发送日报、停用/启用 |
 | 5 立即检查一次 | 与每分钟的定时检查相同，结果打印成一行 |
-| 6 查看日志 | 事件日志、Telegram 通知日志、操作记录、NTC 定时任务 |
+| 6 查看日志 | 事件日志、Telegram 通知日志、操作记录、定时任务 |
 | 7 更新 NTC | 直连或国内镜像；更新后自动载入新版菜单 |
 | 8 依赖管理 | 检测、按需安装、查看账本与卸载（见下文） |
-| 9 限速冲突与开机恢复 | 检测并按需重建 Dog/NTC 规则，开关共享的开机自动恢复 |
+| 9 限速冲突与开机恢复 | 检查限速规则，需要时重建，开关与 Dog 共用的开机恢复 |
 | 10 卸载 NTC | 需输入 `UNINSTALL` 确认 |
 
 ### 命令行
 
 ```text
-用法: sudo ntc [命令]
+用法：sudo ntc [命令]
 
   （无命令）                 打开菜单
-  status [--json]            状态：用量、阈值、预测、执行状态、TC、定时任务、Telegram
-  explain [--json]           解释流量统计口径、触发阈值和当前执行状态
+  status [--json]            查看用量、触发线、预计、限速和通知状态
+  explain [--json]           解释为什么限速或不限速
   check                      立即检查一次（与每分钟的定时检查相同）
   config                     配置向导
   config show                显示当前配置
@@ -159,18 +159,17 @@ sudo ntc
   pause | resume             暂停 / 恢复限制（流量照常统计）
   grace <分钟>               宽限一段时间，期间只统计、不限速
   enable | disable           启用 / 停用流量监控
-  logs [events|telegram|operations]   查看日志
+  logs [all|events|telegram|operations]   查看日志
   telegram test|report       发送测试消息 / 立即发送一次日报
   telegram recipients "ID1,ID2"  设置最多 10 个通知接收者
+  notify [status|test|wecom|feishu|dingtalk|webhook]  配置或检查其他通知渠道
   update [--mirror]          更新 NTC（--mirror 走国内镜像）
   uninstall                  卸载 NTC
   self-check [网卡]          只读检查 TC 状态
   version                    显示各组件版本
   help                       显示本帮助
 
-旧参数仍可用：--install [--yes]、--update、--uninstall、--stop、--logs [类型]、--config、
---self-check [网卡]、--recover-tc [--auto|--manual]、
---dependencies check|install [--yes]|remove [--all] [--yes]|owned
+旧参数仍可用（见 README）：--install、--update、--uninstall、--stop、--logs、--config、--self-check、--recover-tc、--dependencies
 ```
 
 - 参数不对（未知命令、缺值、越界、多余参数）时打印用法到标准错误，退出码 `2`；未配置时 `check`、`config show` 等以退出码 `1` 说明原因。

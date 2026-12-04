@@ -144,7 +144,7 @@ test_ntc21_ui_dependency_menus_have_common_frame() {
         printf 'installed\n'
     }
     out=$(COLUMNS=80 dependency_menu <<< '0') || return 1
-    grep -Fq '依赖检测、安装与卸载' <<< "$out" || return 1
+    grep -Fq '依赖管理' <<< "$out" || return 1
     ! grep -Fq '===' <<< "$out" || return 1
     [ "$(grep -c '─' <<< "$out")" -ge 2 ] || return 1
     bin="$work/bin"
@@ -155,7 +155,7 @@ test_ntc21_ui_dependency_menus_have_common_frame() {
         ln -s "$(command -v "$tool")" "$bin/$tool" || return 1
     done
     out=$(COLUMNS=80 PATH="$bin" dependency_host_menu <<< '0') || return 1
-    grep -Fq '依赖检测与安装' <<< "$out" || return 1
+    grep -Fq '依赖管理' <<< "$out" || return 1
     ! grep -Fq '===' <<< "$out" || return 1
     [ "$(grep -c '─' <<< "$out")" -ge 2 ]
 }

@@ -2768,7 +2768,7 @@ test_dashboard_rejects_invalid_period_start_day_before_calculation() {
     printf '%s\n' TRAFFIC_MODE=total TRAFFIC_PERIOD=monthly TRAFFIC_LIMIT=100 TRAFFIC_UNIT=decimal \
         PERIOD_START_DAY=99 MAIN_INTERFACE=eth0 > "$work/traffic_monitor_config.txt"
     show_dashboard > "$work/output" 2>&1 || return 1
-    grep -Fq '配置异常：周期起始日必须为 1–31' "$work/output" || return 1
+    grep -Fq '周期起始日 99 不对（要在 1–31 之间），选 2 修改' "$work/output" || return 1
     ! grep -Fq '每月 1 日重置' "$work/output"
 }
 
@@ -5471,6 +5471,16 @@ test_main_menu_fits_terminal_widths() {
             COLUMNS=$cols NO_COLOR=1 TERM=dumb show_main_menu > "$work/out" 2>&1 || return 1
             if grep -q $'\033' "$work/out"; then return 1; fi
             grep -Fq '10. 卸载 NTC' "$work/out" || return 1
+            grep -Fq '9. 限速冲突与开机恢复' "$work/out" || return 1
+            if [ "$cols" -eq 120 ]; then
+                if [ "$state" = unconfigured ]; then
+                    grep -Fq '选 2 设置流量监控（共 7 项）' "$work/out" || return 1
+                    grep -Fq '61.25 GB（eth0，自然月）' "$work/out" || return 1
+                else
+                    grep -Fq '用到 499 GB 时整机限速 50 kbit/s' "$work/out" || return 1
+                    grep -Fq '触发线 = 限额 500 GB − 提前量 1 GB' "$work/out" || return 1
+                fi
+            fi
             while IFS= read -r line; do
                 ui_measure width "$line"
                 if [ "$width" -gt "$cols" ]; then
@@ -6710,18 +6720,18 @@ test_dashboard_telegram_line_shows_warn_levels() {
             "* * * * * $WORK_DIR/trafficcop-lite-telegram.sh -cron >/dev/null 2>&1 # TrafficCop-Lite Telegram"
     }
     out=$(show_dashboard 2>&1) || return 1
-    grep -Fq '已启用，每日 08:00 日报；预警 80%、90%' <<< "$out" || return 1
+    grep -Fq '已启用 · 每天 08:00 发日报 · 用量 80%、90% 时预警' <<< "$out" || return 1
     printf '%s\n' WARN_PERCENTS= >> "$work/tg_notifier_config.txt"
     out=$(show_dashboard 2>&1) || return 1
-    grep -Fq '已启用，每日 08:00 日报；预警已关闭' <<< "$out" || return 1
+    grep -Fq '已启用 · 每天 08:00 发日报 · 用量预警已关闭' <<< "$out" || return 1
     printf '%s\n' WARN_PERCENTS=95,abc >> "$work/tg_notifier_config.txt"
     out=$(show_dashboard 2>&1) || return 1
-    grep -Fq '预警 80%、90%' <<< "$out" || return 1
+    grep -Fq '用量 80%、90% 时预警' <<< "$out" || return 1
     read_current_crontab() {
         printf '%s\n' "* * * * * $WORK_DIR/trafficcop-lite-monitor.sh --run >/dev/null 2>&1 # TrafficCop-Lite Monitor"
     }
     out=$(show_dashboard 2>&1) || return 1
-    grep -Fq '定时任务缺失，不会发送' <<< "$out" || return 1
+    grep -Fq '定时任务丢失，现在不会发送。选 4 进入时会尝试补上' <<< "$out" || return 1
     printf '%s\n' TG_DISABLED=true >> "$work/tg_notifier_config.txt"
     out=$(show_dashboard 2>&1) || return 1
     grep -Eq 'Telegram +已停用' <<< "$out"

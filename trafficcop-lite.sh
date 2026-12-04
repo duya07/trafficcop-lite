@@ -2459,7 +2459,7 @@ cancel_shutdown_interactive() {
 UPDATE_DIRECT_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 UPDATE_PROXY_BASE="https://v6.gh-proxy.org/https://raw.githubusercontent.com/${REPO}/${BRANCH}"
 # 主菜单：1–5 流量监控，6–10 系统维护（两列时编号竖排）。
-MAIN_MENU_LABELS=(状态详情 修改监控配置 限制执行 "Telegram 通知" 立即检查一次 查看日志 "更新 NTC" 依赖管理 "TC 冲突处理 / 自动恢复" "卸载 NTC")
+MAIN_MENU_LABELS=(状态详情 修改监控配置 限制执行 "Telegram 通知" 立即检查一次 查看日志 "更新 NTC" 依赖管理 "限速冲突与开机恢复" "卸载 NTC")
 MAIN_MENU_SPLIT=5
 
 pause() {
@@ -2506,7 +2506,7 @@ dashboard_month_bytes() {
 show_dashboard() {
     local config="$WORK_DIR/traffic_monitor_config.txt" usage_file="$WORK_DIR/current_traffic_state"
     local tg_config="$WORK_DIR/tg_notifier_config.txt" now cron="" cron_ok=true
-    local iface mode period day month unit limit tolerance lmode speed disabled partial
+    local iface mode period day raw_day month unit limit tolerance lmode speed disabled partial
     local status usage threshold pstart pend updated pct age summary left_text
     local level word color detail cron_entry text until fc elapsed avg projected hit missing report_time warn
     now=$(date +%s)
@@ -2514,16 +2514,17 @@ show_dashboard() {
     cron=$(read_current_crontab 2>/dev/null) || cron_ok=false
 
     if [ ! -f "$config" ]; then
-        ui_row "$YELLOW" "○ 未配置" "流量监控尚未配置，输入 2 开始（约 1 分钟）"
+        ui_row "$YELLOW" "○ 未配置" "选 2 设置流量监控（共 7 项）"
         iface=$(dashboard_default_interface)
         if [ -n "$iface" ] && usage=$(dashboard_month_bytes "$iface") && usage=$(ntc_bytes_to_unit "$usage" decimal); then
-            ui_kv "本月已用" "$(ntc_num "$usage") GB（$iface，vnStat 按自然月统计）"
+            ui_kv "本月已用" "$(ntc_num "$usage") GB（$iface，自然月）"
         fi
     else
         iface=$(ntc_kv "$config" MAIN_INTERFACE) || iface="?"
         mode=$(ntc_kv "$config" TRAFFIC_MODE) || mode=total
         period=$(ntc_kv "$config" TRAFFIC_PERIOD) || period=monthly
-        day=$(ntc_int "$(ntc_kv "$config" PERIOD_START_DAY)" 1 31) || day=""
+        raw_day=$(ntc_kv "$config" PERIOD_START_DAY) || raw_day="?"
+        day=$(ntc_int "$raw_day" 1 31) || day=""
         month=$(ntc_int "$(ntc_kv "$config" PERIOD_START_MONTH)" 1 12) || month=1
         unit=$(ntc_unit_label "$(ntc_kv "$config" TRAFFIC_UNIT)")
         limit=$(ntc_kv "$config" TRAFFIC_LIMIT) || limit=""
@@ -2544,7 +2545,7 @@ show_dashboard() {
         if [ -n "$day" ]; then
             summary="$iface · $(ntc_mode_label "$mode") · $(ntc_period_label "$period" "$day" "$month")"
         else
-            summary="$iface · $(ntc_mode_label "$mode") · 配置异常：周期起始日必须为 1–31"
+            summary="$iface · $(ntc_mode_label "$mode") · 周期起始日 ${raw_day//[[:cntrl:]]/?} 不对（要在 1–31 之间），选 2 修改"
         fi
         if until=$(ntc_date_epoch "$pend"); then
             left_text=$(awk -v e="$((until + 86400))" -v n="$now" 'BEGIN { printf "%.2f", (e - n) / 86400 }')
@@ -2579,12 +2580,15 @@ show_dashboard() {
             fi
             ui_usage_kv "本期已用" "$(ntc_num "$usage") $unit / $(ntc_num "$limit") $unit" "$pct" "$text"
         else
-            ui_kv "本期已用" "尚未统计（定时任务每分钟更新）"
+            ui_kv "本期已用" "还没有数据（每分钟检查一次）"
         fi
         if [ "$lmode" = shutdown ]; then
-            ui_kv "超额处理" "达到 $(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold") $unit 后关机"
+            ui_kv "超额处理" "用到 $(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold") $unit 时关机"
         else
-            ui_kv "超额处理" "达到 $(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold") $unit 后整机限速 ${speed:-?} kbit/s"
+            ui_kv "超额处理" "用到 $(ntc_num "$threshold" 2>/dev/null || printf '%s' "$threshold") $unit 时整机限速 ${speed:-?} kbit/s"
+        fi
+        if [[ "$tolerance" =~ ^[0-9]+(\.[0-9]+)?$ && "$tolerance" =~ [1-9] ]]; then
+            ui_row "$DIM" "" "触发线 = 限额 $(ntc_num "$limit") $unit − 提前量 $(ntc_num "$tolerance") $unit" "$DIM"
         fi
         if [ -n "$usage" ] && fc=$(ntc_forecast "$usage" "$threshold" "$pstart" "$pend" "$now"); then
             read -r elapsed _ _ avg projected hit <<< "$fc"
@@ -2593,12 +2597,12 @@ show_dashboard() {
             elif awk -v e="$elapsed" 'BEGIN { exit !(e < 1) }'; then
                 ui_kv "本期预计" "本期刚开始，满一天后显示预计用量"
             elif [ "$hit" != -1 ]; then
-                ui_row "$DIM" "本期预计" "约 $(ntc_num "$projected") $unit，按目前速度 $(date -d "@$hit" '+%m-%d' 2>/dev/null || echo '?') 达到阈值" "$YELLOW"
+                ui_row "$DIM" "本期预计" "约 $(ntc_num "$projected") $unit，照现在的速度 $(date -d "@$hit" '+%m-%d' 2>/dev/null || echo '?') 用到触发线" "$YELLOW"
             else
-                ui_kv "本期预计" "约 $(ntc_num "$projected") $unit（按本期日均 $(ntc_num "$avg") $unit）"
+                ui_kv "本期预计" "约 $(ntc_num "$projected") $unit，本期日均 $(ntc_num "$avg") $unit"
             fi
         fi
-        [ "$partial" != true ] || ui_note "本期 vnStat 历史不完整，已用量可能偏低；进入新周期后恢复正常。"
+        [ "$partial" != true ] || ui_note "本期开头的流量没有记录，已用量可能偏低。下个周期会恢复正常，不用处理。"
     fi
 
     if [ ! -f "$tg_config" ]; then
@@ -2606,17 +2610,21 @@ show_dashboard() {
     elif [ "$(ntc_kv "$tg_config" TG_DISABLED)" = true ]; then
         ui_kv "Telegram" "已停用"
     elif ! $cron_ok; then
-        ui_kv "Telegram" "已配置（读不出 root crontab，不能确认是否在发送）"
+        ui_kv "Telegram" "已配置，但读不到定时任务，不确定是否在发送"
     elif ! ntc_cron_has_entry "$cron" "$WORK_DIR/$TELEGRAM_SCRIPT"; then
-        ui_kv "Telegram" "定时任务缺失，不会发送（选 4 打开时会自动补上）"
+        ui_kv "Telegram" "定时任务丢失，现在不会发送。选 4 进入时会尝试补上"
     else
         report_time=$(ntc_kv "$tg_config" DAILY_REPORT_TIME) || report_time=""
         warn=$(ntc_tg_warn_percents "$tg_config")
-        if [ "$warn" = off ]; then warn="预警已关闭"; else warn="预警 ${warn//,/%、}%"; fi
-        ui_kv "Telegram" "已启用${report_time:+，每日 $report_time 日报}；$warn"
+        if [ "$warn" = off ]; then
+            warn="用量预警已关闭"
+        else
+            warn="用量 ${warn//,/%、}% 时预警"
+        fi
+        ui_kv "Telegram" "已启用${report_time:+ · 每天 $report_time 发日报} · $warn"
     fi
     if ! missing=$(ntc_missing_tools); then
-        ui_warn "缺少依赖：$missing（选 8 安装）"
+        ui_warn "缺少软件包：$missing。选 8 安装"
     fi
     ui_rule
 }
@@ -2644,7 +2652,7 @@ main_menu() {
             return 0
         fi
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 10); then
-            ui_warn "无效选择，请输入 0–10。"
+            ui_warn "请输入 0–10 的编号。"
             sleep 1
             continue
         fi

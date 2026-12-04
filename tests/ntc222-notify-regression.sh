@@ -401,6 +401,83 @@ test_ntc222_notify_dingtalk_over_loopback() {
 
 run_test 'DingTalk loopback validates millisecond URL signature, keywords and length' test_ntc222_notify_dingtalk_over_loopback
 
+ntc222_notify_dingtalk_clock_cases() {
+    local NTC222_DATE_MODE='' mode output expected calls before failures=0
+    printf '%s\n' "https://127.0.0.1:$NTC222_HTTP_PORT/dingtalk/accepted" SECtestsecret > "$WORK_DIR/dingtalk-input"
+    main --notify dingtalk --url - --secret - < "$WORK_DIR/dingtalk-input" >/dev/null || return 1
+    date() {
+        case "${1:-}" in
+            +%s%3N)
+                printf '%s\n' milliseconds >> "$WORK_DIR/date-calls"
+                case "$NTC222_DATE_MODE" in
+                    modern) printf '%s\n' 1700000000123 ;;
+                    literal) printf '%s\n' '1700000000%3N' ;;
+                    short) printf '%s\n' 123 ;;
+                    *) printf '%s\n' 'fixture rejected millisecond format' >&2; return 1 ;;
+                esac
+                ;;
+            +%s)
+                printf '%s\n' seconds >> "$WORK_DIR/date-calls"
+                case "$NTC222_DATE_MODE" in
+                    invalid) printf '%s\n' 'not epoch seconds' ;;
+                    failed) printf '%s\n' 1700000000; return 1 ;;
+                    *) printf '%s\n' 1700000000 ;;
+                esac
+                ;;
+            *) command date -u -d "@$NTC22_EPOCH" "$@" ;;
+        esac
+    }
+    : > "$WORK_DIR/http-requests"
+    for mode in modern literal rejected short invalid failed; do
+        NTC222_DATE_MODE=$mode
+        : > "$WORK_DIR/date-calls"
+        before=$(wc -l < "$WORK_DIR/http-requests") || return 1
+        calls=$'milliseconds\nseconds'
+        case "$mode" in
+            modern)
+                calls=milliseconds
+                expected='/dingtalk/accepted?timestamp=1700000000123&sign=MhvU0gAL8Hb%2B7ixEIvwuAThiacacreSMo9LF952YiD8%3D'
+                ;;
+            literal|rejected|short)
+                expected='/dingtalk/accepted?timestamp=1700000000000&sign=7LVwF0dAF3%2F%2BMRRulbpE4y72Ogzykc6bS2nG4I99T4s%3D'
+                ;;
+            *) expected='' ;;
+        esac
+        if [ -z "$expected" ]; then
+            if output=$(main --notify test dingtalk 2>&1) || [ "$(wc -l < "$WORK_DIR/http-requests")" -ne "$before" ]; then
+                printf 'DingTalk sent a request without a valid clock (%s)\n' "$mode" >&2
+                failures=$((failures + 1))
+            fi
+        elif ! output=$(main --notify test dingtalk 2>&1) ||
+             [ "$(wc -l < "$WORK_DIR/http-requests")" -ne "$((before + 1))" ] ||
+             ! jq -es --arg expected "$expected" 'last.path == $expected' "$WORK_DIR/http-requests" >/dev/null; then
+            printf 'DingTalk did not send the expected millisecond signature (%s)\n' "$mode" >&2
+            failures=$((failures + 1))
+        fi
+        if [ "$(command cat "$WORK_DIR/date-calls")" != "$calls" ] || [[ "$output" == *SECtestsecret* ]]; then
+            printf 'DingTalk used the wrong date path or exposed the signing key (%s)\n' "$mode" >&2
+            failures=$((failures + 1))
+        fi
+    done
+    [ "$failures" -eq 0 ]
+}
+
+test_ntc222_notify_dingtalk_legacy_date_falls_back() {
+    local rc=0 NTC222_HTTP_PID='' NTC222_HTTP_PORT=''
+    ntc222_notify_fixture || return 1
+    if ntc222_notify_loopback_start; then
+        ntc222_notify_dingtalk_clock_cases || rc=$?
+    else
+        rc=1
+    fi
+    if [ -n "$NTC222_HTTP_PID" ]; then
+        ntc222_notify_loopback_stop || rc=1
+    fi
+    return "$rc"
+}
+
+run_test 'DingTalk signs with seconds plus three zeros on date without milliseconds' test_ntc222_notify_dingtalk_legacy_date_falls_back
+
 ntc222_notify_webhook_http_cases() {
     local route output header='Bearer synthetic-webhook-secret="x\y"' stamp machine expected
     for route in accepted empty redirect bad-http; do

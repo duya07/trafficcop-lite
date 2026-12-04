@@ -2193,7 +2193,12 @@ notify_robot_text_payload() {
 notify_dingtalk_url() {
     local url="$1" secret="$2" timestamp signature separator
     if [ -z "$secret" ]; then printf '%s' "$url"; return 0; fi
-    timestamp=$(date +%s%3N) && [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
+    # 部分 date 会原样输出 %3N，返回码仍为零。
+    if ! timestamp=$(date +%s%3N 2>/dev/null) || [[ ! "$timestamp" =~ ^[0-9]{4,}$ ]]; then
+        timestamp=$(date +%s 2>/dev/null) || return 1
+        [[ "$timestamp" =~ ^[0-9]+$ ]] || return 1
+        timestamp="${timestamp}000"
+    fi
     signature=$(notify_hmac_sha256 "$secret" "$timestamp"$'\n'"$secret") || return 1
     signature=$(printf '%s' "$signature" | jq -Rr @uri) || return 1
     url=${url%%#*}

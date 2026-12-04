@@ -4028,7 +4028,7 @@ test_status_line_reports_unreadable_crontab() {
     printf '%s\n' LIMIT_MODE=tc TRAFFIC_LIMIT=100 PERIOD_START_DAY=1 MAIN_INTERFACE=eth0 > "$work/traffic_monitor_config.txt"
     read_current_crontab() { return 1; }
     show_dashboard > "$work/output" 2>&1 || return 1
-    grep -Fq '无法读取 root crontab' "$work/output" || return 1
+    grep -Fq '无法读取定时任务' "$work/output" || return 1
     ! grep -Fq '定时任务缺失' "$work/output"
 }
 

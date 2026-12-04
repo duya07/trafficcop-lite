@@ -285,6 +285,48 @@ MOCK
     [ "$(stat -c %a "$installed")" = 755 ] && [ ! -e "$work/state" ] && [ ! -e "$work/forbidden" ] && [ ! -e "$work/shared.lock" ]
 }
 
+test_ntc224_status_copy_preserves_json_detail() {
+    local state work json_detail human_detail
+    local COLUMNS=120 NO_COLOR=1
+    for state in cron-unreadable shutdown; do
+        work=$(mktemp -d "$TEST_ROOT/ntc224-status-$state.XXXXXX") || return 1
+        ntc21_explain_fixture "$work" || return 1
+        case "$state" in
+            cron-unreadable)
+                crontab() {
+                    if [ "$#" -ne 1 ] || [ "$1" != -l ]; then
+                        printf 'crontab\n' >> "$F5_WORK/forbidden"
+                        return 94
+                    fi
+                    printf 'permission denied for fixture\n' >&2
+                    return 1
+                }
+                json_detail='无法读取 root crontab，不能确认监控是否在运行'
+                human_detail='无法读取定时任务，不能确认监控是否在运行'
+                ;;
+            shutdown)
+                command sed -i 's/^STATUS=.*/STATUS=shutdown/' "$USAGE_STATE_FILE" || return 1
+                command sed -i 's/^LIMIT_MODE=.*/LIMIT_MODE=shutdown/' "$CONFIG_FILE" || return 1
+                json_detail='已达到阈值，按配置关机'
+                human_detail='已达到触发线，按配置关机'
+                ;;
+        esac
+        main --status --json > "$work/status.json" || return 1
+        main --explain --json > "$work/explain.json" || return 1
+        cmp -s "$work/status.json" "$work/explain.json" || return 1
+        jq -e --arg detail "$json_detail" '.status.detail == $detail' "$work/status.json" >/dev/null || return 1
+        main --status > "$work/status.txt" || return 1
+        main --explain > "$work/explain.txt" || return 1
+        grep -Fq -- "$human_detail" "$work/status.txt" || return 1
+        grep -Fxq -- "原因：$human_detail" "$work/explain.txt" || return 1
+        if [ "$state" = cron-unreadable ]; then
+            grep -Fq '读不到定时任务' "$work/status.txt" || return 1
+        fi
+        [ ! -e "$work/forbidden" ] || return 1
+    done
+}
+
+run_test 'UX status and explain keep legacy JSON details while using new terminal wording' test_ntc224_status_copy_preserves_json_detail
 run_root_test 'F5 public ntc explain dispatches without initializing the main or monitor work directory' test_ntc21_explain_public_cli_is_readonly
 run_test 'F5 explain normal snapshot uses the status JSON values' test_ntc21_explain_normal_snapshot
 run_test 'F5 explain limited snapshot separates records from live kernel evidence' test_ntc21_explain_limited_snapshot

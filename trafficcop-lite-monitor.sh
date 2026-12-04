@@ -690,14 +690,18 @@ ntc_tg_warn_percents() {
 
 # 综合状态（主菜单仪表盘与「状态详情」共用，按优先级取第一条）。
 # $1=已停用 $2=能读取 root crontab $3=监控定时任务存在（三者取 true/false） $4=健康文件
-# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch]
+# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情]
 # 输出一行：级别<TAB>状态词<TAB>说明。级别为 ok|warn|err|off（调用方据此选颜色），说明可能为空。
 ntc_overall_status() {
-    local kind text hhmm
+    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线'
+    if [ "${9:-}" = --json ]; then
+        cron_detail='无法读取 root crontab'
+        threshold_label='阈值'
+    fi
     if [ "$1" = true ]; then
         printf 'off\t○ 已停用\t不统计也不限速（在「限制执行」里启用）\n'
     elif [ "$2" != true ]; then
-        printf 'warn\t! 状态未知\t无法读取 root crontab，不能确认监控是否在运行\n'
+        printf 'warn\t! 状态未知\t%s，不能确认监控是否在运行\n' "$cron_detail"
     elif [ "$3" != true ]; then
         printf 'warn\t! 未运行\t定时任务缺失（在「限制执行」里启用流量监控）\n'
     else
@@ -706,7 +710,7 @@ ntc_overall_status() {
             error:*) printf 'err\t✗ 异常\t%s\n' "$text" ;;
             unknown:*) printf 'warn\t… 等待首次检查\t定时任务每分钟检查一次\n' ;;
             *:limited) printf 'err\t● 已限速\t整机限速 %s kbit/s，进入新周期后自动解除\n' "${6:-?}" ;;
-            *:shutdown) printf 'err\t● 已安排关机\t已达到阈值，按配置关机\n' ;;
+            *:shutdown) printf 'err\t● 已安排关机\t已达到%s，按配置关机\n' "$threshold_label" ;;
             *:shutdown_external) printf 'warn\t! 已有关机计划\t系统里已有其他程序安排的关机\n' ;;
             *:grace)
                 if [[ "${7:-}" =~ ^[1-9][0-9]*$ ]] && hhmm=$(date -d "@$7" '+%m-%d %H:%M' 2>/dev/null); then
@@ -5860,9 +5864,9 @@ config_show_summary() {
             monitor) policy_text="保存后暂停限制，只统计" ;;
             grace:*) policy_text="保存后先宽限 ${CONFIG_EXCEED_POLICY#grace:} 分钟" ;;
         esac
-        ui_kv "本期已用" "$(ntc_num "$usage") $unit_label，已达到阈值：$policy_text"
+        ui_kv "本期已用" "$(ntc_num "$usage") $unit_label，已到触发线：$policy_text"
     else
-        ui_kv "本期已用" "$(ntc_num "$usage") $unit_label，未达到阈值"
+        ui_kv "本期已用" "$(ntc_num "$usage") $unit_label，还没到触发线"
     fi
     printf '\n'
 }
@@ -6110,7 +6114,7 @@ config_set_cli() {
             return 1
         fi
         if [ "${DISABLED:-false}" = "true" ]; then
-            ui_err "流量监控已停用：请先运行 sudo ntc enable（或在「限制执行」里启用）再修改配置。"
+            ui_err "流量监控已停用。要修改配置，先运行 sudo ntc enable，或到 限制执行 → 7 启用。"
             return 1
         fi
     fi
@@ -6463,7 +6467,7 @@ enforcement_reason_label() {
 }
 
 status_collect() {
-    local cron usage state_start updated
+    local output_format="${1:-}" cron usage state_start updated
     ST_NOW=$(date +%s)
     ST_CONFIGURED=false
     ST_VALID=false
@@ -6531,7 +6535,7 @@ status_collect() {
         ST_LEVEL=err ST_WORD="✗ 配置有误" ST_DETAIL="$ST_CONFIG_ERROR"
     else
         IFS=$'\t' read -r ST_LEVEL ST_WORD ST_DETAIL < <(ntc_overall_status "${DISABLED:-false}" "$ST_CRON_OK" \
-            "$ST_CRON_MONITOR" "$HEALTH_STATE_FILE" "$ST_STATE_STATUS" "${LIMIT_SPEED:-}" "$ST_ENF_UNTIL" "$ST_NOW")
+            "$ST_CRON_MONITOR" "$HEALTH_STATE_FILE" "$ST_STATE_STATUS" "${LIMIT_SPEED:-}" "$ST_ENF_UNTIL" "$ST_NOW" "$output_format")
     fi
 
     ST_TG=none ST_TG_REPORT="" ST_TG_WARN=""
@@ -6657,7 +6661,7 @@ status_print_human() {
     fi
 
     if ! $ST_CRON_OK; then
-        ui_kv "定时任务" "无法读取 root crontab"
+        ui_kv "定时任务" "读不到定时任务"
     else
         text="流量检查 $($ST_CRON_MONITOR && printf '已安装' || printf '未安装')"
         text+=" · Telegram $($ST_CRON_TELEGRAM && printf '已安装' || printf '未安装')"
@@ -6838,7 +6842,7 @@ monitor_explain() {
         1:--json) json=true ;;
         *) printf '用法：trafficcop-lite-monitor.sh --explain [--json]\n' >&2; return 2 ;;
     esac
-    status_collect
+    status_collect "${1:-}"
     if ! $ST_CONFIGURED; then
         unavailable='尚未配置流量监控'
     elif ! $ST_VALID; then
@@ -6876,7 +6880,7 @@ monitor_status() {
             return 2
             ;;
     esac
-    status_collect
+    status_collect "${1:-}"
     if $json; then
         status_print_json
     else

@@ -2114,7 +2114,7 @@ ensure_vnstat_daily_retention() {
         ui_note "vnStat 目前只保留 ${current_days:-未知} 天的日数据，${period_word}重置的周期至少需要 $required_days 天。"
         # 读到 EOF 与回答 n 一样取消（1.2.x 读到 EOF 会按“是”继续修改 vnStat）。
         if ! ui_confirm "由 NTC 把 vnStat 日数据保留期调整为 $required_days 天？" y; then
-            echo "未调整 vnStat 日数据保留期，已取消本次配置；原监控配置不会被覆盖。"
+            echo "已取消，原配置没有改动。"
             return 1
         fi
     fi
@@ -2930,10 +2930,9 @@ configure_history_policy() {
     esac
     printf '\n'
     ui_warn "vnStat 历史不足以覆盖周期起点 $period_start。"
-    ui_note "现有流量历史约从 $available_start 开始，此前的流量无法补回；继续的话本期已用量会偏低，"
-    ui_note "限制仍按这个偏低的数字执行。主菜单会一直提示，直到进入历史完整的新周期。"
-    if ! ui_confirm "按现有 vnStat 历史继续？" n; then
-        echo "已取消配置；原配置未被覆盖。"
+    ui_note "流量记录从 $available_start 才开始，之前的用量找不回来。继续的话，本期已用量会偏低，限制也按偏低的数字执行，直到下个周期。"
+    if ! ui_confirm "按现有记录继续？" n; then
+        echo "已取消，原配置没有改动。"
         return 1
     fi
     ALLOW_PARTIAL_HISTORY=true
@@ -3140,7 +3139,7 @@ configure_post_save_enforcement() {
 # 1.2.0 及更早版本在这里要么死循环（有的还每轮写日志），要么用默认值继续保存。
 cancel_config_on_eof() {
     echo "" >&2
-    echo "输入已结束，已取消本次配置；原有配置保持不变。" >&2
+    echo "已取消，原配置没有改动。" >&2
     if ! rollback_initial_vnstat_transaction; then
         echo "vnStat 状态未能完整恢复。" >&2
     fi
@@ -3178,11 +3177,10 @@ initial_config() {
     config_show_summary "$preview_usage" "$preview_threshold"
     if ! ui_confirm "保存？" y; then
         rollback_initial_vnstat_transaction || ui_err "vnStat 状态未能完整恢复。"
-        ui_note "已取消，原配置未改动。"
+        ui_note "已取消，原配置没有改动。"
         return 1
     fi
-    config_commit || return 1
-    ui_ok "配置已保存。"
+    config_commit
 }
 
 # 返回指定年月的周期锚点。若用户配置了不存在的日期（如 2 月 31 日），使用当月最后一天。
@@ -5678,7 +5676,7 @@ config_start_day_note() {
 config_wizard_collect() {
     local answer detected value default_choice unit_label tolerance_default
 
-    ui_title "流量监控配置" "共 7 项；回车使用 [ ] 里的值，Ctrl-D 随时取消"
+    ui_title "流量监控配置" "共 7 项。方括号里是当前值，直接回车就用它；按 Ctrl-D 退出不保存。"
 
     detected="${MAIN_INTERFACE:-}"
     [ -n "$detected" ] || detected=$(detect_main_interface) || detected=""
@@ -5707,7 +5705,7 @@ config_wizard_collect() {
         max) default_choice=4 ;;
         *) default_choice=3 ;;
     esac
-    ui_read_int value "2/7 统计方向" "$default_choice" 1 4 || return 1
+    ui_read_int value "2/7 统计方向（填 1–4）" "$default_choice" 1 4 || return 1
     case "$value" in
         1) TRAFFIC_MODE=out ;;
         2) TRAFFIC_MODE=in ;;
@@ -5724,7 +5722,7 @@ config_wizard_collect() {
         yearly) default_choice=3 ;;
         *) default_choice=1 ;;
     esac
-    ui_read_int value "3/7 重置周期" "$default_choice" 1 3 || return 1
+    ui_read_int value "3/7 重置周期（填 1–3）" "$default_choice" 1 3 || return 1
     case "$value" in
         1) TRAFFIC_PERIOD=monthly ;;
         2) TRAFFIC_PERIOD=quarterly ;;
@@ -5735,7 +5733,7 @@ config_wizard_collect() {
     else
         PERIOD_START_MONTH=1
     fi
-    ui_read_int PERIOD_START_DAY "    每期从几号开始（没有这一天的月份按月末算）" "${PERIOD_START_DAY:-1}" 1 31 || return 1
+    ui_read_int PERIOD_START_DAY "    每期从几号开始（1–31；没有这一天的月份按最后一天算）" "${PERIOD_START_DAY:-1}" 1 31 || return 1
     config_start_day_note "$PERIOD_START_DAY"
 
     printf '\n'
@@ -5748,32 +5746,32 @@ config_wizard_collect() {
 
     printf '\n'
     while true; do
-        ui_read_decimal value "5/7 每期流量限额（$unit_label）" "${TRAFFIC_LIMIT:-}" || return 1
-        if compare_decimal "$value" 0 gt; then
-            TRAFFIC_LIMIT=$(normalize_decimal "$value")
+        ui_read_decimal answer "5/7 每期流量限额（$unit_label，可以有小数，如 500 或 1.5）" "${TRAFFIC_LIMIT:-}" || return 1
+        if compare_decimal "$answer" 0 gt; then
+            TRAFFIC_LIMIT=$(normalize_decimal "$answer")
             break
         fi
-        ui_warn "限额必须大于 0。"
+        ui_warn "限额要大于 0，你填的是 $answer。"
     done
     tolerance_default="${TRAFFIC_TOLERANCE:-$(default_tolerance "$TRAFFIC_LIMIT")}"
     while true; do
-        ui_read_decimal value "6/7 提前量（$unit_label，用量达到「限额 − 提前量」就执行）" "$tolerance_default" || return 1
-        if compare_decimal "$value" "$TRAFFIC_LIMIT" lt; then
-            TRAFFIC_TOLERANCE=$(normalize_decimal "$value")
+        ui_read_decimal answer "6/7 提前量（$unit_label，比限额少用这么多就执行；0 表示用满才执行）" "$tolerance_default" || return 1
+        if compare_decimal "$answer" "$TRAFFIC_LIMIT" lt; then
+            TRAFFIC_TOLERANCE=$(normalize_decimal "$answer")
             break
         fi
-        ui_warn "提前量必须小于限额 $TRAFFIC_LIMIT $unit_label。"
+        ui_warn "提前量要小于限额 $TRAFFIC_LIMIT $unit_label，你填的是 $answer。"
     done
 
     printf '\n'
-    ui_option 1 "整机限速" "限速后仍能 SSH 登录处理"
-    ui_option 2 "关机" "最省流量，需要到服务商面板开机"
+    ui_option 1 "整机限速" "还能 SSH 登录"
+    ui_option 2 "关机" "最省流量，要去服务商面板开机"
     if [ "${LIMIT_MODE:-tc}" = shutdown ]; then default_choice=2; else default_choice=1; fi
-    ui_read_int value "7/7 达到阈值后" "$default_choice" 1 2 || return 1
+    ui_read_int value "7/7 超额处理" "$default_choice" 1 2 || return 1
     if [ "$value" = 1 ]; then
         LIMIT_MODE=tc
-        ui_read_int LIMIT_SPEED "    限速（kbit/s）" "${LIMIT_SPEED:-20}" 1 10000000 || return 1
-        ui_read_int TC_BOOT_GRACE_MINUTES "    开机后几分钟内先不限速（防止开机即被限死；0 = 立即限速）" \
+        ui_read_int LIMIT_SPEED "    限速（kbit/s，1–10000000；50 大约够 SSH 用）" "${LIMIT_SPEED:-20}" 1 10000000 || return 1
+        ui_read_int TC_BOOT_GRACE_MINUTES "    开机宽限（分钟，0–1440）：开机后这么久内不限速，免得刚开机就连不上；0 表示立即限速" \
             "${TC_BOOT_GRACE_MINUTES:-10}" 0 1440 || return 1
     else
         LIMIT_MODE=shutdown
@@ -5806,15 +5804,15 @@ config_ask_exceed_policy() {
     unit_label=$(ntc_unit_label "$TRAFFIC_UNIT")
     if [ "$LIMIT_MODE" = shutdown ]; then action="关机"; else action="限速"; fi
     printf '\n'
-    ui_warn "本期已用 $(ntc_num "$usage") $unit_label，已达到新的执行阈值 $(ntc_num "$threshold") $unit_label。"
-    ui_note "为免保存后立刻${action}，请选择这次怎么处理："
+    ui_warn "本期已用 $(ntc_num "$usage") $unit_label，已经超过新的触发线 $(ntc_num "$threshold") $unit_label。"
+    ui_note "保存后会马上${action}。这次怎么处理？"
     ui_option 1 "先宽限一段时间" "推荐"
     ui_option 2 "立即${action}"
-    ui_option 3 "只统计，暂停执行" "之后在「限制执行」里恢复"
+    ui_option 3 "暂停限制，只统计" "之后在 限制执行 里恢复"
     ui_read_int value "请选择" 1 1 3 || return 1
     case "$value" in
         1)
-            ui_read_int minutes "    宽限分钟数" 10 1 1440 || return 1
+            ui_read_int minutes "    宽限多少分钟（1–1440）" 10 1 1440 || return 1
             CONFIG_EXCEED_POLICY="grace:$minutes"
             ;;
         2) CONFIG_EXCEED_POLICY=now ;;
@@ -5857,7 +5855,7 @@ config_show_summary() {
     if compare_decimal "$usage" "$threshold" ge; then
         case "$CONFIG_EXCEED_POLICY" in
             now) if [ "$LIMIT_MODE" = shutdown ]; then policy_text="保存后立即关机"; else policy_text="保存后立即限速"; fi ;;
-            monitor) policy_text="保存后暂停执行，只统计" ;;
+            monitor) policy_text="保存后暂停限制，只统计" ;;
             grace:*) policy_text="保存后先宽限 ${CONFIG_EXCEED_POLICY#grace:} 分钟" ;;
         esac
         ui_kv "本期已用" "$(ntc_num "$usage") $unit_label，已达到阈值：$policy_text"
@@ -5928,12 +5926,13 @@ monitor_cron_present() {
 
 # 保存之后：定时任务缺失才写入（不再每次重写 crontab），然后立即检查一轮，让主菜单马上有数据。
 config_after_save() {
-    if ! monitor_cron_present; then
-        if setup_crontab >/dev/null; then
-            ui_ok "已添加每分钟一次的检查任务。"
-        else
-            ui_err "定时任务写入失败：流量不会被自动检查，请稍后在 ntc 主菜单的「限制执行」里启用流量监控。"
-        fi
+    if monitor_cron_present; then
+        ui_ok "配置已保存。"
+    elif setup_crontab >/dev/null 2>&1; then
+        ui_ok "配置已保存。"
+        ui_ok "已添加每分钟一次的检查任务。"
+    else
+        ui_err "配置已保存，但定时任务没有写入，流量不会自动检查。到 限制执行 → 7 启用流量监控 重试。"
     fi
     monitor_check_now || true
     return 0
@@ -5971,12 +5970,12 @@ save_vnstat_max_bandwidth() {
 configure_vnstat_max_bandwidth() {
     local old="${VNSTAT_MAX_BANDWIDTH:-0}"
     ui_title "vnStat 异常速率上限" "高级"
-    ui_note "vnStat 会丢弃超过这个速率的读数，用来过滤网卡计数器跳变造成的虚高流量。"
-    ui_note "0 表示不检查（NTC 默认）；只在出现用量突然暴涨的误报时才需要设置。"
+    ui_note "vnStat 会忽略超过这个速率的读数。网卡计数偶尔会跳一个很大的数，导致流量突然暴涨，这时才需要设置。"
+    ui_note "0 表示不检查（默认）。"
     printf '\n'
     if ! prompt_vnstat_max_bandwidth; then
         printf '\n'
-        ui_note "已取消。"
+        ui_note "已取消，原配置没有改动。"
         return 1
     fi
     if [ "$VNSTAT_MAX_BANDWIDTH" = "$old" ]; then
@@ -5993,7 +5992,7 @@ configure_vnstat_max_bandwidth() {
 
 # ntc config（主菜单「修改监控配置」）。
 configure_menu() {
-    local choice n rc=0
+    local choice n rc=0 problems
     # 由 ntc 主菜单调起时（NTC_MENU_PAUSE=1），不经过子菜单就结束的路径在返回前停一下，免得结果被主菜单重画盖掉；
     # 子菜单里的动作自己会停，命令行 ntc config 不停。
     if [ ! -f "$CONFIG_FILE" ]; then
@@ -6002,7 +6001,10 @@ configure_menu() {
         return "$rc"
     fi
     if ! read_config >/dev/null 2>&1; then
-        ui_warn "现有配置文件有误，将重新配置（保存前不会改动原文件）。"
+        problems=$(read_config --read-only 2>&1 | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} 配置错误：//' |
+            awk 'NF { sub(/。$/, ""); printf "%s%s", sep, $0; sep = "；" }')
+        problems=${problems//[[:cntrl:]]/}
+        ui_warn "现在的配置文件有问题${problems:+：$problems}。下面重新设置一遍，保存前不会动原文件。"
         if initial_config; then config_after_save; else rc=1; fi
         [ "${NTC_MENU_PAUSE:-}" != 1 ] || ui_pause
         return "$rc"
@@ -6011,8 +6013,8 @@ configure_menu() {
         ui_title "流量监控配置" "已停用"
         config_summary_rows
         printf '\n'
-        ui_warn "流量监控已停用：不会安装定时任务，也不会统计、限速或关机。"
-        ui_note "如需继续监控或修改配置，请先在 ntc 主菜单的「限制执行」里选择启用。"
+        ui_warn "流量监控已停用，不统计、不限速、不关机。"
+        ui_note "要修改配置，先到 限制执行 → 7 启用。"
         [ "${NTC_MENU_PAUSE:-}" != 1 ] || ui_pause
         return 0
     fi
@@ -6021,7 +6023,7 @@ configure_menu() {
         ui_title "修改监控配置"
         config_summary_rows
         printf '\n'
-        ui_option 1 "修改配置" "逐项确认，回车保留当前值"
+        ui_option 1 "修改配置" "逐项过一遍，回车不变"
         ui_option 2 "vnStat 异常速率上限" "高级"
         ui_rule
         ui_option 0 "返回"
@@ -6030,7 +6032,7 @@ configure_menu() {
             return 0
         fi
         if ! n=$(ntc_int "$(ntc_trim "$choice")" 0 2); then
-            ui_warn "无效选择，请输入 0–2。"
+            ui_warn "请输入 0–2 的编号。"
             sleep 1
             continue
         fi
@@ -6079,6 +6081,9 @@ config_set_usage() {
   --action tc|shutdown                --speed kbit/s（1-10000000）
   --boot-grace 分钟（0-1440）          --vnstat-max-bw Mbit/s（0-50000，0 = 不检查）
   --when-over grace:分钟|now|monitor  保存时用量已达到阈值的处理（默认 grace:10）
+    grace:分钟 先宽限再执行
+    now 立即执行
+    monitor 暂停限制，只统计
   --allow-partial-history             vnStat 历史不足以覆盖周期起点时仍然保存
   --yes                               不再确认（vnStat 日数据保留期不足时自动调整）
 未给出的项保持当前值；首次配置至少需要 --limit。参数也可写成 --limit=500。
@@ -6087,13 +6092,14 @@ EOF
 }
 
 config_set_error() {
-    printf '%s\n' "ntc config set：$*" >&2
+    local received="${2//[[:cntrl:]]/}"
+    printf '%s\n' "ntc config set：$1（收到：$received）" >&2
     printf '%s\n' "运行 ntc config set --help 查看参数。" >&2
 }
 
 # ntc config set：与向导相同的校验和保存事务，但不逐项提问。
 config_set_cli() {
-    local arg value had_config=false changed=false only_max_bw=true preview_usage preview_threshold
+    local arg value normalized had_config=false changed=false only_max_bw=true preview_usage preview_threshold
 
     if [ -f "$CONFIG_FILE" ]; then
         had_config=true
@@ -6122,37 +6128,37 @@ config_set_cli() {
                 case "$arg" in
                     --interface|--mode|--period|--start-day|--start-month|--unit|--limit|--tolerance|--action|\
                     --speed|--boot-grace|--vnstat-max-bw|--when-over) ;;
-                    *) config_set_error "无法识别的参数：$arg"; return 2 ;;
+                    *) config_set_error "无法识别的参数：$arg" "$arg"; return 2 ;;
                 esac
                 if [ "$#" -lt 2 ]; then
-                    config_set_error "$arg 需要一个值"
+                    config_set_error "$arg 需要一个值" ""
                     return 2
                 fi
                 value="$2"
                 shift 2
                 ;;
-            *) config_set_error "无法识别的参数：$arg"; return 2 ;;
+            *) config_set_error "无法识别的参数：$arg" "$arg"; return 2 ;;
         esac
         case "$arg" in
             --when-over)
                 case "$value" in
                     now|monitor) CONFIG_EXCEED_POLICY="$value" ;;
                     grace:*)
-                        value=$(ntc_int "${value#grace:}" 1 1440) || { config_set_error "--when-over grace:分钟 的分钟数必须是 1–1440"; return 2; }
-                        CONFIG_EXCEED_POLICY="grace:$value"
+                        normalized=$(ntc_int "${value#grace:}" 1 1440) || { config_set_error "--when-over grace:分钟 的分钟数必须是 1–1440" "$value"; return 2; }
+                        CONFIG_EXCEED_POLICY="grace:$normalized"
                         ;;
-                    *) config_set_error "--when-over 只能是 grace:分钟、now 或 monitor"; return 2 ;;
+                    *) config_set_error "--when-over 只能是 grace:分钟、now 或 monitor" "$value"; return 2 ;;
                 esac
                 continue
                 ;;
             --interface)
-                interface_exists "$value" || { config_set_error "网卡不存在：$value（可用：$(list_interfaces)）"; return 2; }
+                interface_exists "$value" || { config_set_error "网卡不存在：$value（可用：$(list_interfaces)）" "$value"; return 2; }
                 MAIN_INTERFACE="$value"
                 ;;
             --mode)
                 case "$value" in
                     out|in|total|max) TRAFFIC_MODE="$value" ;;
-                    *) config_set_error "--mode 只能是 out、in、total 或 max"; return 2 ;;
+                    *) config_set_error "--mode 只能是 out、in、total 或 max" "$value"; return 2 ;;
                 esac
                 ;;
             --period)
@@ -6160,68 +6166,68 @@ config_set_cli() {
                     monthly|m) TRAFFIC_PERIOD=monthly ;;
                     quarterly|q) TRAFFIC_PERIOD=quarterly ;;
                     yearly|y) TRAFFIC_PERIOD=yearly ;;
-                    *) config_set_error "--period 只能是 monthly、quarterly 或 yearly"; return 2 ;;
+                    *) config_set_error "--period 只能是 monthly、quarterly 或 yearly" "$value"; return 2 ;;
                 esac
                 ;;
             --start-day)
-                PERIOD_START_DAY=$(ntc_int "$value" 1 31) || { config_set_error "--start-day 必须是 1–31 的整数"; return 2; }
+                PERIOD_START_DAY=$(ntc_int "$value" 1 31) || { config_set_error "--start-day 必须是 1–31 的整数" "$value"; return 2; }
                 ;;
             --start-month)
-                PERIOD_START_MONTH=$(ntc_int "$value" 1 12) || { config_set_error "--start-month 必须是 1–12 的整数"; return 2; }
+                PERIOD_START_MONTH=$(ntc_int "$value" 1 12) || { config_set_error "--start-month 必须是 1–12 的整数" "$value"; return 2; }
                 ;;
             --unit)
                 case "${value,,}" in
                     gb|decimal) TRAFFIC_UNIT=decimal ;;
                     gib|binary) TRAFFIC_UNIT=binary ;;
-                    *) config_set_error "--unit 只能是 GB 或 GiB"; return 2 ;;
+                    *) config_set_error "--unit 只能是 GB 或 GiB" "$value"; return 2 ;;
                 esac
                 ;;
             --limit)
-                if ! value=$(normalize_decimal "$value") || ! compare_decimal "$value" 0 gt; then
-                    config_set_error "--limit 必须是大于 0 的数字"
+                if ! normalized=$(normalize_decimal "$value") || ! compare_decimal "$normalized" 0 gt; then
+                    config_set_error "--limit 必须是大于 0 的数字" "$value"
                     return 2
                 fi
-                TRAFFIC_LIMIT="$value"
+                TRAFFIC_LIMIT="$normalized"
                 ;;
             --tolerance)
-                TRAFFIC_TOLERANCE=$(normalize_decimal "$value") || { config_set_error "--tolerance 必须是不小于 0 的数字"; return 2; }
+                TRAFFIC_TOLERANCE=$(normalize_decimal "$value") || { config_set_error "--tolerance 必须是不小于 0 的数字" "$value"; return 2; }
                 ;;
             --action)
                 case "$value" in
                     tc|limit) LIMIT_MODE=tc ;;
                     shutdown) LIMIT_MODE=shutdown ;;
-                    *) config_set_error "--action 只能是 tc 或 shutdown"; return 2 ;;
+                    *) config_set_error "--action 只能是 tc 或 shutdown" "$value"; return 2 ;;
                 esac
                 ;;
             --speed)
-                LIMIT_SPEED=$(ntc_int "$value" 1 10000000) || { config_set_error "--speed 必须是 1–10000000 的整数（kbit/s）"; return 2; }
+                LIMIT_SPEED=$(ntc_int "$value" 1 10000000) || { config_set_error "--speed 必须是 1–10000000 的整数（kbit/s）" "$value"; return 2; }
                 ;;
             --boot-grace)
-                TC_BOOT_GRACE_MINUTES=$(ntc_int "$value" 0 1440) || { config_set_error "--boot-grace 必须是 0–1440 的整数（分钟）"; return 2; }
+                TC_BOOT_GRACE_MINUTES=$(ntc_int "$value" 0 1440) || { config_set_error "--boot-grace 必须是 0–1440 的整数（分钟）" "$value"; return 2; }
                 ;;
             --vnstat-max-bw)
-                vnstat_max_bandwidth_valid "$value" || { config_set_error "--vnstat-max-bw 必须是 0–50000 的整数（Mbit/s）"; return 2; }
+                vnstat_max_bandwidth_valid "$value" || { config_set_error "--vnstat-max-bw 必须是 0–50000 的整数（Mbit/s）" "$value"; return 2; }
                 VNSTAT_MAX_BANDWIDTH=$((10#$value))
                 changed=true
                 continue
                 ;;
-            *) config_set_error "无法识别的参数：$arg"; return 2 ;;
+            *) config_set_error "无法识别的参数：$arg" "$value"; return 2 ;;
         esac
         changed=true
         only_max_bw=false
     done
 
     if ! $changed; then
-        config_set_error "没有给出要修改的配置项"
+        config_set_error "没有给出要修改的配置项" ""
         return 2
     fi
     if ! $had_config; then
         if [ -z "${TRAFFIC_LIMIT:-}" ]; then
-            config_set_error "首次配置至少需要 --limit"
+            config_set_error "首次配置至少需要 --limit" "${TRAFFIC_LIMIT:-}"
             return 2
         fi
         if [ -z "${MAIN_INTERFACE:-}" ] && ! MAIN_INTERFACE=$(detect_main_interface); then
-            config_set_error "没有检测到默认网卡，请用 --interface 指定"
+            config_set_error "没有检测到默认网卡，请用 --interface 指定" "${MAIN_INTERFACE:-}"
             return 2
         fi
         TRAFFIC_MODE="${TRAFFIC_MODE:-total}"
@@ -6237,7 +6243,7 @@ config_set_cli() {
     [ "$TRAFFIC_PERIOD" = yearly ] || PERIOD_START_MONTH=1
     PERIOD_START_MONTH="${PERIOD_START_MONTH:-1}"
     if ! compare_decimal "${TRAFFIC_TOLERANCE:-0}" "$TRAFFIC_LIMIT" lt; then
-        config_set_error "提前量（${TRAFFIC_TOLERANCE:-0}）必须小于限额（$TRAFFIC_LIMIT）"
+        config_set_error "提前量（${TRAFFIC_TOLERANCE:-0}）必须小于限额（$TRAFFIC_LIMIT）" "${TRAFFIC_TOLERANCE:-0}"
         return 2
     fi
 
@@ -6245,7 +6251,7 @@ config_set_cli() {
         ui_title "修改 vnStat 异常速率上限"
         ui_kv "异常速率" "${VNSTAT_MAX_BANDWIDTH} Mbit/s（0 = 不检查）"
         if [ "$CONFIG_ASSUME_YES" != true ] && ! ui_confirm "保存？" y; then
-            ui_note "已取消，原配置未改动。"
+            ui_note "已取消，原配置没有改动。"
             return 1
         fi
         save_vnstat_max_bandwidth || return 1
@@ -6264,11 +6270,10 @@ config_set_cli() {
     config_show_summary "$preview_usage" "$preview_threshold"
     if [ "$CONFIG_ASSUME_YES" != true ] && ! ui_confirm "保存？" y; then
         rollback_initial_vnstat_transaction || ui_err "vnStat 状态未能完整恢复。"
-        ui_note "已取消，原配置未改动。"
+        ui_note "已取消，原配置没有改动。"
         return 1
     fi
     config_commit || return 1
-    ui_ok "配置已保存。"
     config_after_save
 }
 

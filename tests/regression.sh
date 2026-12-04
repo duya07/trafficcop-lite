@@ -4311,7 +4311,7 @@ test_monitor_interactive_respects_disabled_and_explicit_yes() {
     configure_menu <<< 1 > "$work/out-disabled" 2>&1 || return 1
     assert_absent "$work/calls" || return 1
     grep -Fq '停用' "$work/out-disabled" || return 1
-    grep -Fq '「限制执行」' "$work/out-disabled" || return 1
+    grep -Fq '要修改配置，先到 限制执行 → 7 启用。' "$work/out-disabled" || return 1
 
     read_config() { DISABLED=false; return 0; }
     for answer in 0 '' x; do
@@ -4872,6 +4872,12 @@ test_config_set_validates_arguments_without_prompting() {
             return 1
         fi
     done
+    rc=0
+    ( config_set_cli --limit=abc ) > "$CONFIG_SET_WORK/out" 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && grep -Fq -- '--limit 必须是大于 0 的数字（收到：abc）' "$CONFIG_SET_WORK/out" || return 1
+    rc=0
+    ( config_set_cli --when-over grace:0 ) > "$CONFIG_SET_WORK/out" 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && grep -Fq -- '--when-over grace:分钟 的分钟数必须是 1–1440（收到：grace:0）' "$CONFIG_SET_WORK/out" || return 1
     cmp -s "$CONFIG_SET_WORK/config.orig" "$CONFIG_FILE" || return 1
     assert_absent "$CONFIG_SET_WORK/events" || return 1
 

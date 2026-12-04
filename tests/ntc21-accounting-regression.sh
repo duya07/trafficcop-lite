@@ -103,6 +103,107 @@ test_ntc21_vnstat_timezone_matches_daily_buckets() {
     [ -z "${TZ+x}" ]
 }
 
+ntc224_config_cron_case() {
+    local entry="$1" install="$2" work text
+    work=$(mktemp -d "$TEST_ROOT/ntc224-config-cron.XXXXXX") || return 1
+    ntc21_prepare_vnstat_fixture "$work" || return 1
+    CONFIG_FILE="$work/config"
+    VNSTAT_CONFIG_PATH_FILE="$work/vnstat-path"
+    SCRIPT_PATH="$work/trafficcop-lite-monitor.sh"
+    PERIOD_STATE_FILE="$work/period"
+    USAGE_STATE_FILE="$work/usage"
+    HEALTH_STATE_FILE="$work/health"
+    ENFORCEMENT_STATE_FILE="$work/enforcement"
+    SHUTDOWN_STATE_FILE="$work/shutdown"
+    TC_STATE_FILE="$work/tc"
+    TC_BIN=''
+    LOG_SIGNATURE_FILE="$work/log-signature"
+    ROOT_CRONTAB_LOCK_FILE="$work/own-cron.lock"
+    TC_HIERARCHY_LOCK_FILE="$work/traffic-tc.lock"
+    TRAFFIC_TOOLS_CRONTAB_LOCK_FILE="$work/shared-cron.lock"
+    VNSTAT_MAX_BANDWIDTH=0
+    printf '%s\n' 'DailyDays -1' 'TrafficlessEntries 0' 'SaveInterval 1' 'UpdateInterval 30' \
+        'UseUTC 1' 'MaxBWntc-fixture0 0' > "$VNSTAT_CONFIG_PATH"
+    jq '.interfaces[0].traffic.day=[{date:{year:2026,month:7,day:1},rx:1000000000,tx:0}]' \
+        "$work/vnstat.json" > "$work/data.json" || return 1
+    mv "$work/data.json" "$work/vnstat.json" || return 1
+    printf '%s\n' '30 4 * * * /fixture/other-job' > "$work/cron"
+    cat() {
+        case "${1:-}" in
+            /proc/"$$"/comm) printf 'vnstatd\n' ;;
+            /proc/*/comm) printf 'fixture-process\n' ;;
+            *) command cat "$@" ;;
+        esac
+    }
+    tr() {
+        if [ "$*" = '\0 \n' ]; then
+            printf 'vnstatd\n--config\n%s\n' "$work/vnstat.conf"
+        else
+            command tr "$@"
+        fi
+    }
+    vnstat() {
+        case "$*" in
+            --version) printf 'vnStat 2.12\n' ;;
+            --config\ "$work"/*\ --showconfig) command cat "$2" ;;
+            --config\ "$work/vnstat.conf"\ *--json) command cat "$work/vnstat.json" ;;
+            *) printf 'vnstat\n' >> "$work/unexpected"; return 97 ;;
+        esac
+    }
+    ip() {
+        [ "$*" = 'link show ntc-fixture0' ]
+    }
+    kill() {
+        printf 'kill\n' >> "$work/unexpected"
+        return 97
+    }
+    crontab() {
+        if [ "$#" -ne 1 ]; then return 96; fi
+        if [ "$1" = -l ]; then command cat "$work/cron"; return; fi
+        case "$1" in "$TMPDIR"/*) ;; *) return 96 ;; esac
+        printf 'attempt\n' >> "$work/cron-attempts"
+        [ "$install" = success ] || return 1
+        cp -- "$1" "$work/cron"
+    }
+    if [ "$entry" = wizard ]; then
+        configure_menu <<< $'\n3\n1\n1\n1\n500\n1\n1\n50\n10\ny' > "$work/output" 2>&1 || {
+            command cat "$work/output" >&2
+            return 1
+        }
+    elif ! config_set_cli --limit 500 --tolerance 1 --speed 50 --yes > "$work/output" 2>&1; then
+        command cat "$work/output" >&2
+        return 1
+    fi
+    [ "$(ntc_kv "$CONFIG_FILE" TRAFFIC_LIMIT)" = 500 ] || return 1
+    [ "$(ntc_kv "$HEALTH_STATE_FILE" HEALTH)" = ok ] || return 1
+    [ "$(command cat "$work/cron-attempts")" = attempt ] || return 1
+    [ ! -e "$work/unexpected" ] || return 1
+    text=$(command cat "$work/output")
+    if [ "$install" = success ]; then
+        [[ "$text" == *'配置已保存。'* && "$text" == *'已添加每分钟一次的检查任务。'* ]] || return 1
+        grep -Fxq "* * * * * $SCRIPT_PATH --run >/dev/null 2>&1 # TrafficCop-Lite Monitor" "$work/cron" || return 1
+        grep -Fxq '30 4 * * * /fixture/other-job' "$work/cron"
+    else
+        [ "$(command cat "$work/cron")" = '30 4 * * * /fixture/other-job' ] || return 1
+        grep -Fq 'Crontab 设置失败' "$LOG_FILE" || return 1
+        if [ "$(grep -Fc '配置已保存，但定时任务没有写入，流量不会自动检查。到 限制执行 → 7 启用流量监控 重试。' <<< "$text")" -ne 1 ] ||
+           [[ "$text" == *'配置已保存。'* || "$text" == *'定时任务写入失败：'* || "$text" == *'已添加每分钟一次的检查任务。'* ]]; then
+            printf '%s saved the configuration but did not give the single failure message\n' "$entry" >&2
+            return 1
+        fi
+    fi
+}
+
+test_ntc224_configuration_reports_cron_failure_after_save() {
+    local entry status=0
+    for entry in cli wizard; do
+        ( ntc224_config_cron_case "$entry" failure ) || status=1
+        ( ntc224_config_cron_case "$entry" success ) || status=1
+    done
+    return "$status"
+}
+
+run_test 'configuration keeps a saved result and reports cron installation failure once' test_ntc224_configuration_reports_cron_failure_after_save
 run_test '2.1 empty vnStat days fail closed while real zero samples remain valid' test_ntc21_vnstat_empty_days_are_not_zero_usage
 run_test '2.1 real vnStat accounting keeps decimal and binary semantics for all modes' test_ntc21_binary_decimal_accounting_real_chain
 run_test '2.1 vnStat daily timezone follows UseUTC or the host' test_ntc21_vnstat_timezone_matches_daily_buckets

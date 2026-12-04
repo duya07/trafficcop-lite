@@ -363,14 +363,15 @@ sudo ntc telegram test
 
 ### 其他通知渠道
 
-在「Telegram 通知 → 其他通知渠道」里配置企业微信群机器人、飞书自定义机器人和钉钉自定义机器人。也可直接使用命令行。
+在「Telegram 通知 → 其他通知渠道」里配置企业微信群机器人、飞书自定义机器人、钉钉自定义机器人或通用 Webhook。也可直接使用命令行。
 
 ```bash
 sudo ntc notify wecom --url - --enable  # 从标准输入读取一行 HTTPS 地址
 sudo ntc notify feishu --url - --secret - --keyword - --enable
 sudo ntc notify dingtalk --url - --secret - --keyword - --enable
+sudo ntc notify webhook --url - --header - --enable
 sudo ntc notify status                 # 脱敏查看配置和启用状态
-sudo ntc notify test wecom             # 只向指定渠道发送测试消息
+sudo ntc notify test webhook           # 只向指定渠道发送测试消息
 sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发送
 ```
 
@@ -379,6 +380,18 @@ sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发
 地址从隐藏输入或标准输入读取。启用但未填地址时，状态页显示「配置不完整」，定时任务跳过该渠道。渠道可在 Telegram 未配置或已停用时独立工作。已有 Telegram 配置的日报时间、时区、预警档位和机器名同样用于其他渠道。
 
 企业微信使用 text 消息，正文超过 2048 字节时在 UTF-8 字符边界截断。各渠道独立保存限速、解除、新周期、关机、预警、日报和监控健康的发送进度；某渠道失败时，下一轮只重试该渠道尚未成功的通知。新渠道从启用后首次检查时的状态起算，之后停用再启用会保留原进度。
+
+#### 通用 Webhook 请求
+
+从标准输入先读地址，再读取一条可选的 `名称: 值` 请求头，例如 `Authorization: Bearer …`。省略 `--header -` 会保留原值，给该参数输入空行可清除请求头。HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。
+
+请求使用 `POST` 和 `Content-Type: application/json`。收到 HTTP 2xx 即记为送达，不跟随重定向。JSON 固定八个字段：`source`（`trafficcop-lite`）、`version`（NTC 版本）、`host`（通知机器名）、`event`（事件）、`level`（等级）、`title`（标题）、`text`（正文）、`time`（带时区的 ISO 8601 时间）。
+
+| `level` | `event` |
+| --- | --- |
+| `info` | `limit_lifted`、`new_cycle`、`daily_report`、`monitor_recovered`、`test` |
+| `warning` | `limit_applied`、低于 90% 档位的 `quota_warning` |
+| `critical` | `shutdown_warning`、`monitor_error`、达到 90% 或更高档位的 `quota_warning` |
 
 配置 `notify_channels.conf` 为 `0600`。`notify-channel-state/` 保存各渠道记录，目录为 `0700`，记录为 `0600`。更新快照包含两者，更新回滚会一起恢复。完整卸载删除这两项，选择备份时会留在私有卸载备份中。改回 2.2.1 或更早的脚本时，原定时任务与渠道文件可以保留，独立渠道暂停发送；重新升级后可继续使用。
 

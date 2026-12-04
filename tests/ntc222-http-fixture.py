@@ -24,6 +24,13 @@ class Handler(BaseHTTPRequestHandler):
             response = {'accepted': b'{"errcode":0}',
                         'rejected': b'{"errcode":310000,"errmsg":"synthetic-response-value"}',
                         'unknown': b'{"code":0}'}[route]
+        elif self.path.startswith('/webhook/'):
+            route = self.path.split('/')[2].split('?')[0]
+            status, response = {
+                'accepted': (202, b'not a platform acknowledgement'), 'empty': (204, b''),
+                'redirect': (302, b''), 'bad-http': (503, b'synthetic-response-value'),
+                'events': (503, b'synthetic-response-value') if (work / 'reject-webhook').exists() else (200, b''),
+            }[route]
         elif self.path.startswith('/rejected'):
             response = b'{"errcode":93000,"errmsg":"synthetic-response-value"}'
         elif self.path.startswith('/redirect'):

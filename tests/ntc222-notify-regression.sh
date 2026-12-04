@@ -122,11 +122,15 @@ ntc222_notify_loopback_start() {
         local config rewritten
         config=$(command cat) || return 1
         [[ "$*" != *127.0.0.1* && "$*" != *synthetic* && "$*" != *testsecret* && "$*" != *AOc8oJ7* && "$*" != *7LVwF0dAF3* ]] || return 95
-        # The product validates HTTPS. Only the fixture rewrites this one origin to local HTTP.
-        [[ "$config" == 'url = "https://127.0.0.1:'"$NTC222_HTTP_PORT"'/'* ]] || return 95
+        # Accept only the fixture origin. Rewrite HTTPS to HTTP when needed.
+        case "$config" in
+            'url = "https://127.0.0.1:'"$NTC222_HTTP_PORT"'/'*|\
+            'url = "http://127.0.0.1:'"$NTC222_HTTP_PORT"'/webhook/'*) ;;
+            *) return 95 ;;
+        esac
         [ "$(grep -c '^url[[:space:]]*=' <<< "$config")" = 1 ] || return 95
         rewritten=${config/#'url = "https:'/'url = "http:'}
-        command curl "$@" --noproxy '*' <<< "$rewritten"
+        command curl "$@" --noproxy '*' --proto '=http' <<< "$rewritten"
     }
 }
 
@@ -396,3 +400,147 @@ test_ntc222_notify_dingtalk_over_loopback() {
 }
 
 run_test 'DingTalk loopback validates millisecond URL signature, keywords and length' test_ntc222_notify_dingtalk_over_loopback
+
+ntc222_notify_webhook_http_cases() {
+    local route output header='Bearer synthetic-webhook-secret="x\y"' stamp machine expected
+    for route in accepted empty redirect bad-http; do
+        printf '%s\n' "http://127.0.0.1:$NTC222_HTTP_PORT/webhook/$route?key=synthetic-webhook-url" \
+            "Authorization: $header" > "$WORK_DIR/webhook-input"
+        if ! main --notify webhook --url - --header - --disable < "$WORK_DIR/webhook-input" >/dev/null; then
+            printf '%s\n' 'Webhook CLI could not save a loopback HTTP endpoint and header' >&2
+            return 1
+        fi
+        if output=$(main --notify test webhook 2>&1); then
+            [[ "$route" == accepted || "$route" == empty ]] || return 1
+        else
+            [[ "$route" == redirect || "$route" == bad-http ]] || return 1
+        fi
+        [[ "$output" != *synthetic-webhook-* && "$output" != *synthetic-response-value* ]] || return 1
+    done
+    stamp=$(date --iso-8601=seconds) || return 1
+    jq -es --arg version "$SCRIPT_VERSION" --arg timestamp "$stamp" --arg header "$header" '
+        length == 4 and all(.[]; .headers.Authorization == $header and .headers["Content-Type"] == "application/json" and
+        (.body | fromjson | keys == ["event","host","level","source","text","time","title","version"] and
+          .source == "trafficcop-lite" and .version == $version and .host == "fixture-node" and .event == "test" and
+          .level == "info" and .title == "测试消息" and (.text | contains("测试消息")) and .time == $timestamp and
+          (.time | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$"))))' \
+        "$WORK_DIR/http-requests" >/dev/null || return 1
+    if grep -Fq '/followed' "$WORK_DIR/http-requests" || grep -Fq 'synthetic-webhook-' "$CRON_LOG"; then return 1; fi
+    printf '%s\n' "https://127.0.0.1:$NTC222_HTTP_PORT/webhook/accepted" '' > "$WORK_DIR/webhook-input"
+    main --notify webhook --url - --header - < "$WORK_DIR/webhook-input" >/dev/null || return 1
+    printf -v machine '%*s' 6500 ''
+    machine=${machine// /汉\"}
+    expected="🔔 [$machine]测试消息。收到这条消息，说明 NTC 通知可以正常推送。"
+    sed -i "s/^MACHINE_NAME=.*/MACHINE_NAME=$machine/" "$CONFIG_FILE" || return 1
+    main --notify test webhook >/dev/null || return 1
+    jq -es --arg host "$machine" --arg text "$expected" 'length == 5 and
+        (last | (.headers | has("Authorization") | not) and (.body | fromjson | .host == $host and .text == $text))' \
+        "$WORK_DIR/http-requests" >/dev/null
+}
+
+test_ntc222_notify_webhook_over_loopback() {
+    local rc=0 NTC222_HTTP_PID='' NTC222_HTTP_PORT=''
+    ntc222_notify_fixture || return 1
+    if ntc222_notify_loopback_start; then
+        ntc222_notify_webhook_http_cases || rc=$?
+    else
+        rc=1
+    fi
+    if [ -n "$NTC222_HTTP_PID" ]; then
+        ntc222_notify_loopback_stop || rc=1
+    fi
+    return "$rc"
+}
+
+test_ntc222_notify_webhook_header_is_private_and_validated() {
+    local before header output url
+    ntc222_notify_fixture || return 1
+    before=$(sha256sum "$WORK_DIR/crontab") || return 1
+    if main --notify webhook --header - <<< 'header without colon' >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$NTC222_CHANNEL_CONFIG" ] && [ "$(sha256sum "$WORK_DIR/crontab")" = "$before" ] || return 1
+    output=$(main --notify status) || return 1
+    [[ "$output" == *Webhook* && "$output" != *自定义请求头* ]] || return 1
+    [ ! -e "$NTC222_CHANNEL_CONFIG" ] || return 1
+    printf '%s\n' 'http://fixture.invalid/webhook?key=synthetic-webhook-url' 'X-NTC-Audit: synthetic-webhook-value=1' > "$WORK_DIR/webhook-input"
+    main --notify webhook --url - --header - --enable < "$WORK_DIR/webhook-input" >/dev/null || return 1
+    [ "$(stat -c %a "$NTC222_CHANNEL_CONFIG")" = 600 ] || return 1
+    output=$(main --notify status) || return 1
+    [[ "$output" == *'http://fixture.invalid/***-url'* && "$output" == *'自定义请求头'* && "$output" != *synthetic-webhook-* && "$output" != *X-NTC-Audit* ]] || return 1
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG")
+    for url in 'file:///etc/passwd' 'http://name:secret@fixture.invalid/webhook' $'http://fixture.invalid/webhook\rheader=bad'; do
+        if main --notify webhook --url - <<< "$url" >/dev/null 2>&1; then return 1; fi
+        [ "$(sha256sum "$NTC222_CHANNEL_CONFIG")" = "$before" ] || return 1
+    done
+    for header in 'Authorization' 'Bad Name: x' $'X-Good: x\rX-Other: y' 'Content-Type: text/plain' 'Content-Length: 1' 'Transfer-Encoding: chunked'; do
+        if main --notify webhook --header - <<< "$header" >/dev/null 2>&1; then return 1; fi
+        [ "$(sha256sum "$NTC222_CHANNEL_CONFIG")" = "$before" ] || return 1
+    done
+    if main --notify webhook --header 'X-NTC-Audit: inline' >/dev/null 2>&1; then return 1; fi
+    if main --notify wecom --header - <<< 'X-NTC-Audit: x' >/dev/null 2>&1; then return 1; fi
+    output=$(main <<< $'7\n4\n5\nX-NTC-Menu: synthetic-menu-value\n\n0\n0\n0') || return 1
+    [[ "$output" == *'HTTP 会明文传输'* && "$output" == *'设置自定义请求头'* && "$output" != *synthetic-menu-value* ]] || return 1
+    [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" WEBHOOK_HEADER)" = 'X-NTC-Menu: synthetic-menu-value' ] || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    output=$(main <<< $'2\n4\n0\n0\n0') || return 1
+    [[ "$output" == *未配置* && "$output" == *'设置自定义请求头'* ]] || return 1
+    sed -i 's/^WEBHOOK_HEADER=.*/WEBHOOK_HEADER=invalid/' "$NTC222_CHANNEL_CONFIG" || return 1
+    output=$(main --notify status) || return 1
+    [[ "$output" == *配置不完整* ]] || return 1
+    if main --notify test webhook >/dev/null 2>&1; then return 1; fi
+    [ ! -e "$WORK_DIR/channel-requests" ]
+}
+
+ntc222_notify_webhook_event_rounds() {
+    sed -i -e 's/^TG_DISABLED=false/TG_DISABLED=true/' -e 's/^WARN_PERCENTS=off/WARN_PERCENTS=80,90/' "$CONFIG_FILE" || return 1
+    main --notify wecom --url - --enable <<< "https://127.0.0.1:$NTC222_HTTP_PORT/accepted" >/dev/null || return 1
+    main --notify webhook --url - --enable <<< "http://127.0.0.1:$NTC222_HTTP_PORT/webhook/events" >/dev/null || return 1
+    ntc22_tg_cron || return 1
+    [ ! -e "$WORK_DIR/http-requests" ] || return 1
+    NTC22_EPOCH=$((NTC22_EPOCH + 86400))
+    ntc22_tg_usage normal 425
+    printf 'HEALTH=error\nREASON=synthetic-monitor-error\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    : > "$WORK_DIR/reject-webhook"
+    ntc22_tg_cron || return 1
+    [ "$(jq -s '[.[] | select(.path == "/accepted")] | length' "$WORK_DIR/http-requests")" = 3 ] || return 1
+    [ ! -e "$WORK_DIR/notify-channel-state/webhook/last_monitor_alert" ] || return 1
+    [ -z "$(ntc_kv "$WORK_DIR/notify-channel-state/webhook/last_traffic_notification" WARN_SENT)" ] || return 1
+    command rm -- "$WORK_DIR/reject-webhook" || return 1
+    ntc22_tg_cron || return 1
+    [ "$(jq -s '[.[] | select(.path == "/accepted")] | length' "$WORK_DIR/http-requests")" = 3 ] || return 1
+    [ "$(ntc_kv "$WORK_DIR/notify-channel-state/webhook/last_traffic_notification" WARN_SENT)" = 80 ] || return 1
+    ntc22_tg_usage limited 499
+    ntc22_tg_cron || return 1
+    ntc22_tg_usage shutdown 499
+    ntc22_tg_cron || return 1
+    ntc22_tg_usage normal 100
+    printf 'HEALTH=ok\nREASON=\nUPDATED_EPOCH=%s\n' "$NTC22_EPOCH" > "$MONITOR_HEALTH_FILE"
+    ntc22_tg_cron || return 1
+    printf '2026-11-26\n' > "$PERIOD_STATE_FILE"
+    sed -i 's/^PERIOD_START=.*/PERIOD_START=2026-11-26/' "$USAGE_STATE_FILE" || return 1
+    ntc22_tg_cron || return 1
+    ntc22_tg_cron || return 1
+    jq -es '[.[] | select(.path == "/webhook/events") | .body | fromjson] |
+        ([.[] | select(.event == "monitor_error") | .text | contains("\n")] | all) and
+        map(.event + ":" + .level) == ["quota_warning:warning","monitor_error:critical","daily_report:info",
+        "quota_warning:warning","monitor_error:critical","daily_report:info","limit_applied:warning","quota_warning:critical",
+        "shutdown_warning:critical","limit_lifted:info","monitor_recovered:info","new_cycle:info"]' \
+        "$WORK_DIR/http-requests" >/dev/null
+}
+
+test_ntc222_notify_webhook_event_levels_and_retry() {
+    local rc=0 NTC222_HTTP_PID='' NTC222_HTTP_PORT=''
+    ntc222_notify_fixture || return 1
+    if ntc222_notify_loopback_start; then
+        ntc222_notify_webhook_event_rounds || rc=$?
+    else
+        rc=1
+    fi
+    if [ -n "$NTC222_HTTP_PID" ]; then
+        ntc222_notify_loopback_stop || rc=1
+    fi
+    return "$rc"
+}
+
+run_test 'Webhook loopback keeps its JSON contract, optional header and HTTP semantics' test_ntc222_notify_webhook_over_loopback
+run_test 'Webhook headers stay private and malformed headers do not reach curl' test_ntc222_notify_webhook_header_is_private_and_validated
+run_test 'Webhook emits all automatic event levels and only retries its failures' test_ntc222_notify_webhook_event_levels_and_retry

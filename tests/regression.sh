@@ -5174,6 +5174,8 @@ test_main_cli_dispatch_and_exit_codes() {
     ! grep -Fxq workdir "$work/events" || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --notify test wecom" notify test wecom || return 1
     expect_dispatch "run $TELEGRAM_SCRIPT --notify wecom --url - --enable" notify wecom --url - --enable || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --notify test webhook" notify test webhook || return 1
+    expect_dispatch "run $TELEGRAM_SCRIPT --notify webhook --url - --header - --enable" notify webhook --url - --header - --enable || return 1
     expect_dispatch "bash $WORK_DIR/$TELEGRAM_SCRIPT" telegram || return 1
     expect_dispatch "update $UPDATE_PROXY_BASE" update --mirror || return 1
     expect_dispatch menu

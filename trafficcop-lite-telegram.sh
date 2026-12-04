@@ -31,8 +31,8 @@ MONITOR_ALERT_STATE_FILE="$WORK_DIR/last_monitor_alert"
 MONITOR_ALERT_INTERVAL="${MONITOR_ALERT_INTERVAL:-21600}"   # 同一异常最多每 6 小时提醒一次
 MONITOR_STALE_SECONDS="${MONITOR_STALE_SECONDS:-600}"       # 健康状态超过 10 分钟未更新视为监控未运行
 SCRIPT_VERSION="2.2.1"
-NOTIFY_CHANNELS=(wecom feishu dingtalk)
-NOTIFY_FIELDS=(ENABLED URL SECRET KEYWORD)
+NOTIFY_CHANNELS=(wecom feishu dingtalk webhook)
+NOTIFY_FIELDS=(ENABLED URL SECRET KEYWORD HEADER)
 
 # >>> ntc-common:ui >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/ui.sh 生成，请改源文件后运行该脚本，勿直接修改。
@@ -1849,7 +1849,8 @@ telegram_send_message() {
 notify_field_allowed() {
     case "$1:$2" in
         wecom:ENABLED|wecom:URL|feishu:ENABLED|feishu:URL|feishu:SECRET|feishu:KEYWORD|\
-        dingtalk:ENABLED|dingtalk:URL|dingtalk:SECRET|dingtalk:KEYWORD) return 0 ;;
+        dingtalk:ENABLED|dingtalk:URL|dingtalk:SECRET|dingtalk:KEYWORD|\
+        webhook:ENABLED|webhook:URL|webhook:HEADER) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1886,9 +1887,24 @@ notify_url_origin() {
     printf '%s://%s' "$scheme" "$authority"
 }
 
+notify_header_valid() {
+    local LC_ALL=C header="$1" name
+    local name_pattern='^[A-Za-z0-9!#$%&'"'"'*+.^_`|~-]+$'
+    [ -n "$header" ] || return 0
+    [[ "$header" == *:* && "$header" != *[[:cntrl:]]* ]] || return 1
+    name=${header%%:*}
+    [[ "$name" =~ $name_pattern ]] || return 1
+    # 媒体类型和传输长度由发送器决定。
+    case "${name,,}" in
+        content-type|content-length|transfer-encoding) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 notify_channel_configured() {
     local channel="$1" prefix="${1^^}"
-    notify_url_origin "$channel" "${NOTIFY_VALUES[${prefix}_URL]:-}" >/dev/null
+    notify_url_origin "$channel" "${NOTIFY_VALUES[${prefix}_URL]:-}" >/dev/null || return 1
+    [ "$channel" != webhook ] || notify_header_valid "${NOTIFY_VALUES[WEBHOOK_HEADER]:-}"
 }
 
 notify_channel_ready() {
@@ -1914,6 +1930,7 @@ notify_channel_label() {
         wecom) printf '%s' 企业微信 ;;
         feishu) printf '%s' 飞书 ;;
         dingtalk) printf '%s' 钉钉 ;;
+        webhook) printf '%s' Webhook ;;
     esac
 }
 
@@ -1932,6 +1949,7 @@ notify_print_channel() {
     ui_kv "$(notify_channel_label "$channel")" "$status · $masked"
     if [ -n "${NOTIFY_VALUES[${prefix}_SECRET]:-}" ]; then ui_kv '签名密钥' '已设置'; fi
     if [ -n "${NOTIFY_VALUES[${prefix}_KEYWORD]:-}" ]; then ui_kv '自定义关键词' '已设置'; fi
+    if [ -n "${NOTIFY_VALUES[${prefix}_HEADER]:-}" ]; then ui_kv '自定义请求头' '已设置'; fi
 }
 
 notify_status() {
@@ -1986,8 +2004,16 @@ notify_save_channel() {
         fi
         NOTIFY_VALUES[${prefix}_$field]=${NOTIFY_CHANGES[$field]}
     done
+    if [ "$channel" = webhook ] && ! notify_header_valid "${NOTIFY_VALUES[WEBHOOK_HEADER]:-}"; then
+        ui_err '请求头无效。请输入一行「名称: 值」，媒体类型和传输长度由程序设置。'
+        return 1
+    fi
     if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then
-        ui_err '地址无效。该渠道需要 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+        if [ "$channel" = webhook ]; then
+            ui_err '地址无效。Webhook 需要 HTTP 或 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+        else
+            ui_err '地址无效。该渠道需要 HTTPS 地址，且地址不能包含用户身份段、空白或换行。'
+        fi
         return 1
     fi
     if notify_any_ready || (read_config --read-only && [ "$TG_DISABLED" = false ]); then ready=true; fi
@@ -2037,7 +2063,7 @@ notify_change_channel() {
         case "$option" in
             --enable) NOTIFY_CHANGES[ENABLED]=true ;;
             --disable) NOTIFY_CHANGES[ENABLED]=false ;;
-            --url|--secret|--keyword)
+            --url|--secret|--keyword|--header)
                 field=${option#--}
                 field=${field^^}
                 notify_field_allowed "$channel" "$field" && [ "${1:-}" = - ] || return 2
@@ -2070,12 +2096,13 @@ notify_curl_value() {
 
 # 凭据和正文只走 stdin。服务器可能回显凭据，错误只返回固定分类。
 notify_http_post() {
-    local url="$1" payload="$2" response http_code
+    local url="$1" payload="$2" header="${3:-}" response http_code
     NOTIFY_RESPONSE_BODY=''
     NOTIFY_SEND_ERROR=''
     if ! response=$({
         printf 'url = "%s"\n' "$(notify_curl_value "$url")"
         printf 'header = "Content-Type: application/json"\n'
+        if [ -n "$header" ]; then printf 'header = "%s"\n' "$(notify_curl_value "$header")"; fi
         printf 'data-binary = "%s"\n' "$(notify_curl_value "$payload")"
     } | curl -q --silent --show-error --globoff --proto '=https,http' --max-time 10 --max-filesize 65536 \
         --config - --write-out '\n%{http_code}' 2>/dev/null); then
@@ -2178,9 +2205,19 @@ notify_dingtalk_url() {
     printf '%s%stimestamp=%s&sign=%s' "$url" "$separator" "$timestamp" "$signature"
 }
 
+notify_webhook_payload() {
+    local event="$1" level="$2" title="$3" text="$4" stamp
+    stamp=$(date --iso-8601=seconds) || return 1
+    printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' "$SCRIPT_VERSION" "$MACHINE_NAME" "$event" "$level" "$title" "$text" "$stamp" |
+        jq -nc --rawfile input /dev/stdin '($input | split("\u0000")) as $parts |
+        {source:"trafficcop-lite",version:$parts[0],host:$parts[1],event:$parts[2],level:$parts[3],
+         title:$parts[4],text:$parts[5],time:$parts[6]}'
+}
+
 notify_business_success() {
     local check
     case "$1" in
+        webhook) return 0 ;;
         wecom|dingtalk) check='.[0].errcode == 0' ;;
         feishu) check='.[0] | if has("code") then .code == 0 else .StatusCode == 0 end' ;;
         *) return 1 ;;
@@ -2207,9 +2244,15 @@ send_notify_channel() {
             url=$(notify_dingtalk_url "$url" "${NOTIFY_VALUES[${prefix}_SECRET]:-}") || return 1
             payload=$(notify_robot_text_payload dingtalk "$text") || return 1
             ;;
+        webhook)
+            if ! payload=$(notify_webhook_payload "$2" "$3" "$4" "$text"); then
+                NOTIFY_SEND_ERROR='无法生成 JSON 事件'
+                return 1
+            fi
+            ;;
         *) return 1 ;;
     esac
-    if notify_http_post "$url" "$payload"; then
+    if notify_http_post "$url" "$payload" "${NOTIFY_VALUES[${prefix}_HEADER]:-}"; then
         if notify_business_success "$channel"; then
             log_cron "$(notify_channel_label "$channel")：发送成功"
             return 0
@@ -2309,18 +2352,25 @@ notify_menu_edit() {
 
 notify_channel_menu() {
     local channel="$1" choice max=4
-    if notify_field_allowed "$channel" SECRET; then max=6; fi
+    case "$channel" in
+        feishu|dingtalk) max=6 ;;
+        webhook) max=5 ;;
+    esac
     while true; do
         ui_title "$(notify_channel_label "$channel")"
         notify_status || true
+        if [ "$channel" = webhook ]; then ui_warn 'HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。'; fi
         ui_option 1 '设置地址' '隐藏输入'
         ui_option 2 '启用自动通知'
         ui_option 3 '停用自动通知'
         ui_option 4 '发送测试消息'
-        if [ "$max" -eq 6 ]; then
-            ui_option 5 '设置签名密钥' '可选，回车保留'
-            ui_option 6 '设置关键词' '可选，回车保留'
-        fi
+        case "$channel" in
+            feishu|dingtalk)
+                ui_option 5 '设置签名密钥' '可选，回车保留'
+                ui_option 6 '设置关键词' '可选，回车保留'
+                ;;
+            webhook) ui_option 5 '设置自定义请求头' '可选，回车保留' ;;
+        esac
         ui_rule
         ui_option 0 '返回'
         ui_prompt "$max" choice || return 0
@@ -2331,7 +2381,10 @@ notify_channel_menu() {
             2) notify_change_channel "$channel" --enable || true ;;
             3) notify_change_channel "$channel" --disable || true ;;
             4) run_with_telegram_lock notify_test_channel "$channel" || true ;;
-            5) notify_menu_edit "$channel" SECRET || true ;;
+            5)
+                if [ "$channel" = webhook ]; then notify_menu_edit "$channel" HEADER || true
+                else notify_menu_edit "$channel" SECRET || true; fi
+                ;;
             6) notify_menu_edit "$channel" KEYWORD || true ;;
         esac
         ui_pause
@@ -2362,7 +2415,9 @@ notify_menu() {
 
 notify_usage() {
     printf '%s\n' '用法：ntc notify [status | test <渠道> | <渠道> [--url -] [--enable|--disable]]'
-    printf '%s\n' '渠道：wecom、feishu、dingtalk。飞书和钉钉支持 --secret - 和 --keyword -。所有值按参数次序从标准输入读取。'
+    printf '%s\n' '渠道：wecom、feishu、dingtalk、webhook。'
+    printf '%s\n' '飞书和钉钉支持 --secret - 和 --keyword -。Webhook 支持 --header -，允许 HTTP 或 HTTPS。'
+    printf '%s\n' '地址、密钥、关键词和请求头按参数次序从标准输入读取。'
 }
 
 notify_command() {

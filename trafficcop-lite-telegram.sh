@@ -2005,6 +2005,10 @@ notify_save_channel() {
         fi
         NOTIFY_VALUES[${prefix}_$field]=${NOTIFY_CHANGES[$field]}
     done
+    if [ "${NOTIFY_VALUES[${prefix}_ENABLED]:-false}" = true ] && [ -z "${NOTIFY_VALUES[${prefix}_URL]:-}" ]; then
+        ui_err '请先填写地址再开启。'
+        return 1
+    fi
     if [ "$channel" = webhook ] && ! notify_header_valid "${NOTIFY_VALUES[WEBHOOK_HEADER]:-}"; then
         ui_err $'请求头无效。请按「名称: 值」填写，值须非空且不含控制字符。\n禁用名称包括 Proxy-*、Host、Content-Type、Content-Length、Transfer-Encoding、Expect、Connection、Upgrade、Trailer、TE、Keep-Alive，大小写不限。'
         return 1

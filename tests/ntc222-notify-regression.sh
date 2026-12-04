@@ -41,7 +41,9 @@ test_ntc222_notify_config_is_private_and_validated() {
     local output before url
     ntc222_notify_fixture || return 1
     command rm -- "$CONFIG_FILE" || return 1
-    main --notify wecom --enable > "$WORK_DIR/configure-output" || return 1
+    # Old incomplete configurations remain readable after new saves are validated.
+    printf '%s\n' 'WECOM_ENABLED=true' 'WECOM_URL=' > "$NTC222_CHANNEL_CONFIG"
+    chmod 600 "$NTC222_CHANNEL_CONFIG" || return 1
     output=$(main --notify status) || return 1
     [[ "$output" == *配置不完整* ]] || return 1
     if main --notify test wecom >/dev/null 2>&1; then return 1; fi
@@ -681,3 +683,45 @@ run_test 'Webhook loopback keeps its JSON contract, optional header and HTTP sem
 run_test 'Webhook headers stay private and malformed headers do not reach curl' test_ntc222_notify_webhook_header_is_private_and_validated
 run_test 'Webhook header format and forbidden names match Dog' test_ntc222_notify_webhook_header_matches_dog
 run_test 'Webhook emits all automatic event levels and only retries its failures' test_ntc222_notify_webhook_event_levels_and_retry
+
+test_ntc223_notify_enable_requires_address() {
+    local channel output before status failed=0
+    ntc222_notify_fixture || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    for channel in wecom feishu dingtalk webhook; do
+        main --notify "$channel" --url - --disable <<< '' >/dev/null || return 1
+        before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+        status=0
+        output=$(main --notify "$channel" --enable 2>&1) || status=$?
+        if [ "$status" -ne 1 ] || [[ "$output" != *'请先填写地址再开启'* ]] ||
+            [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" != "$before" ]; then
+            printf 'CLI allowed enabling %s without an address or changed saved state\n' "$channel" >&2
+            failed=1
+        fi
+        main --notify "$channel" --disable >/dev/null || return 1
+    done
+
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+    output=$(main --notify <<< $'4\n2\n\n0\n0' 2>&1) || return 1
+    if [[ "$output" != *'请先填写地址再开启'* ]] ||
+        [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" != "$before" ]; then
+        printf '%s\n' 'Menu allowed enabling Webhook without an address or changed saved state' >&2
+        failed=1
+    fi
+
+    main --notify webhook --url - --enable <<< 'http://fixture.invalid/webhook' >/dev/null || return 1
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+    status=0
+    output=$(main --notify webhook --url - <<< '' 2>&1) || status=$?
+    if [ "$status" -ne 1 ] || [[ "$output" != *'请先填写地址再开启'* ]] ||
+        [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" != "$before" ]; then
+        printf '%s\n' 'CLI cleared the address while Webhook was still enabled' >&2
+        failed=1
+    fi
+    main --notify webhook --url - --disable <<< '' >/dev/null || return 1
+    grep -Fxq 'WEBHOOK_URL=' "$NTC222_CHANNEL_CONFIG" && grep -Fxq 'WEBHOOK_ENABLED=false' "$NTC222_CHANNEL_CONFIG" || return 1
+    [ "$(command cat "$WORK_DIR/crontab")" = '# fixture user task' ] || return 1
+    return "$failed"
+}
+
+run_test 'enabling notifications requires an address in CLI and menu' test_ntc223_notify_enable_requires_address

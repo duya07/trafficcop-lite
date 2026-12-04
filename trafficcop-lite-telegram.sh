@@ -1983,8 +1983,8 @@ notify_read_preferences() {
 }
 
 notify_read_input() {
-    local field="$1" value=''
-    if [ -t 0 ]; then printf '%s（隐藏输入）: ' "$field" >&2; fi
+    local field="$1" value='' hint="${2:-}"
+    if [ -t 0 ]; then printf '%s（隐藏输入%s）: ' "$field" "${hint:+，$hint}" >&2; fi
     if ! IFS= read -rs value && [ -z "$value" ]; then return 1; fi
     if [ -t 0 ]; then printf '\n' >&2; fi
     NOTIFY_CHANGES[$field]=$value
@@ -2355,15 +2355,18 @@ notify_test_channel() {
 }
 
 notify_menu_edit() {
-    local field="$2"
+    local field="$2" clear_hint="${3:-}"
     local -A NOTIFY_CHANGES=()
-    notify_read_input "$field" || return 1
+    notify_read_input "$field" "$clear_hint" || return 1
     [ -n "${NOTIFY_CHANGES[$field]}" ] || return 0
+    if [ -n "$clear_hint" ] && [ "${NOTIFY_CHANGES[$field]}" = - ]; then
+        NOTIFY_CHANGES[$field]=''
+    fi
     run_with_telegram_lock notify_save_channel "$1"
 }
 
 notify_channel_menu() {
-    local channel="$1" choice max=4
+    local channel="$1" choice max=4 clear_hint='回车保留，输入 - 清除'
     case "$channel" in
         feishu|dingtalk) max=6 ;;
         webhook) max=5 ;;
@@ -2378,10 +2381,10 @@ notify_channel_menu() {
         ui_option 4 '发送测试消息'
         case "$channel" in
             feishu|dingtalk)
-                ui_option 5 '设置签名密钥' '可选，回车保留'
-                ui_option 6 '设置关键词' '可选，回车保留'
+                ui_option 5 '设置签名密钥' "$clear_hint"
+                ui_option 6 '设置关键词' "$clear_hint"
                 ;;
-            webhook) ui_option 5 '设置自定义请求头' '可选，回车保留' ;;
+            webhook) ui_option 5 '设置自定义请求头' "$clear_hint" ;;
         esac
         ui_rule
         ui_option 0 '返回'
@@ -2394,10 +2397,10 @@ notify_channel_menu() {
             3) notify_change_channel "$channel" --disable || true ;;
             4) run_with_telegram_lock notify_test_channel "$channel" || true ;;
             5)
-                if [ "$channel" = webhook ]; then notify_menu_edit "$channel" HEADER || true
-                else notify_menu_edit "$channel" SECRET || true; fi
+                if [ "$channel" = webhook ]; then notify_menu_edit "$channel" HEADER "$clear_hint" || true
+                else notify_menu_edit "$channel" SECRET "$clear_hint" || true; fi
                 ;;
-            6) notify_menu_edit "$channel" KEYWORD || true ;;
+            6) notify_menu_edit "$channel" KEYWORD "$clear_hint" || true ;;
         esac
         ui_pause
     done

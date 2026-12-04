@@ -781,3 +781,45 @@ test_ntc223_notify_reports_saved_config_when_cron_fails() {
 }
 
 run_test 'a saved notification configuration reports cron failure and permits retry' test_ntc223_notify_reports_saved_config_when_cron_fails
+
+test_ntc223_notify_optional_fields_can_be_cleared_from_menu() {
+    local output before cron_before key failed=0
+    ntc222_notify_fixture || return 1
+    command rm -- "$CONFIG_FILE" || return 1
+    main --notify webhook --url - --header - --enable <<< $'http://fixture.invalid/webhook\nX-Fixture: synthetic-head' >/dev/null || return 1
+    main --notify feishu --url - --secret - --keyword - --enable <<< $'https://fixture.invalid/feishu\nsynthetic-feishu-key\nsynthetic-feishu-word' >/dev/null || return 1
+    main --notify dingtalk --url - --secret - --keyword - --enable <<< $'https://fixture.invalid/dingtalk\nsynthetic-ding-key\nsynthetic-ding-word' >/dev/null || return 1
+
+    before=$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab") || return 1
+    output=$(main --notify <<< $'4\n5\n\n\n0\n2\n5\n\n\n6\n\n\n0\n3\n5\n\n\n6\n\n\n0\n0') || return 1
+    [ "$(sha256sum "$NTC222_CHANNEL_CONFIG" "$WORK_DIR/crontab")" = "$before" ] || return 1
+    if [[ "$output" != *'回车保留，输入 - 清除'* ]]; then
+        printf '%s\n' 'Notification menu did not show the optional-field clear gesture' >&2
+        failed=1
+    fi
+
+    cron_before=$(sha256sum "$WORK_DIR/crontab") || return 1
+    output=$(main --notify <<< $'4\n5\n-\n\n0\n2\n5\n-\n\n6\n-\n\n0\n3\n5\n-\n\n6\n-\n\n0\n0') || return 1
+    for key in WEBHOOK_HEADER FEISHU_SECRET FEISHU_KEYWORD DINGTALK_SECRET DINGTALK_KEYWORD; do
+        if ! grep -Fxq "$key=" "$NTC222_CHANNEL_CONFIG"; then
+            printf 'Notification menu did not clear %s\n' "$key" >&2
+            failed=1
+        fi
+    done
+    for key in WEBHOOK FEISHU DINGTALK; do
+        [ "$(ntc_kv "$NTC222_CHANNEL_CONFIG" "${key}_ENABLED")" = true ] || return 1
+    done
+    [ "$(sha256sum "$WORK_DIR/crontab")" = "$cron_before" ] || return 1
+    [[ "$output" != *synthetic-head* && "$output" != *synthetic-feishu-key* && "$output" != *synthetic-ding-key* ]] || return 1
+
+    # A literal dash is interpreted only by the menu. The CLI still uses an empty line.
+    if main --notify webhook --header - <<< '-' >/dev/null 2>&1; then return 1; fi
+    main --notify feishu --keyword - <<< '-' >/dev/null || return 1
+    grep -Fxq 'FEISHU_KEYWORD=-' "$NTC222_CHANNEL_CONFIG" || return 1
+    main --notify feishu --keyword - <<< '' >/dev/null || return 1
+    grep -Fxq 'FEISHU_KEYWORD=' "$NTC222_CHANNEL_CONFIG" || return 1
+    [ ! -e "$WORK_DIR/channel-requests" ] || return 1
+    return "$failed"
+}
+
+run_test 'notification menus can clear optional credentials and keywords without changing CLI input' test_ntc223_notify_optional_fields_can_be_cleared_from_menu

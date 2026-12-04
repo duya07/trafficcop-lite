@@ -375,7 +375,7 @@ sudo ntc notify test webhook           # 只向指定渠道发送测试消息
 sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发送
 ```
 
-飞书和钉钉的签名密钥及自定义关键词可选。示例依次从标准输入读取地址、密钥、关键词各一行。用空行可清除对应字段。配置关键词后会将其放在消息开头。两种 text 请求编码后的 JSON 上限为 20 KB。飞书的签名字段计入 JSON 长度，钉钉的签名随 URL 查询参数发送。
+飞书和钉钉的签名密钥及自定义关键词可选。示例依次从标准输入读取地址、密钥、关键词各一行，用空行可清除对应字段。在菜单中，回车保留原值，输入单个 `-` 清除。配置关键词后会将其放在消息开头。两种 text 请求编码后的 JSON 上限为 20 KB。飞书的签名字段计入 JSON 长度，钉钉的签名随 URL 查询参数发送。
 
 地址从隐藏输入或标准输入读取。启用但未填地址时，状态页显示「配置不完整」，定时任务跳过该渠道。渠道可在 Telegram 未配置或已停用时独立工作。已有 Telegram 配置的日报时间、时区、预警档位和机器名同样用于其他渠道。
 
@@ -387,7 +387,7 @@ sudo ntc notify wecom --disable        # 保留配置和记录，停止自动发
 
 禁用的名称包括 `Proxy-*`、`Host`、`Content-Type`、`Content-Length`、`Transfer-Encoding`、`Expect`、`Connection`、`Upgrade`、`Trailer`、`TE`、`Keep-Alive`，不区分大小写。
 
-省略 `--header -` 或在菜单直接回车会保留原值。用 `--header -` 读取空行可清除请求头。HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。
+在菜单中，回车保留原请求头，输入单个 `-` 清除。使用命令行时，省略 `--header -` 保留原值，使用 `--header -` 读取空行可清除。HTTP 会明文传输地址中的凭据、请求头和消息，建议使用 HTTPS。
 
 请求使用 `POST` 和 `Content-Type: application/json`。收到 HTTP 2xx 即记为送达，不跟随重定向。JSON 固定八个字段：`source`（`trafficcop-lite`）、`version`（NTC 版本）、`host`（通知机器名）、`event`（事件）、`level`（等级）、`title`（标题）、`text`（正文）、`time`（带时区的 ISO 8601 时间）。
 

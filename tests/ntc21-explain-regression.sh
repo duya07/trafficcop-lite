@@ -118,7 +118,7 @@ ntc21_explain_snapshot() {
         grep -Fq '触发线：499 GB = 限额 500 − 提前量 1' <<< "$human" || return 1
         grep -Fq "已用量：$(jq -r .usage <<< "$explain_json") GB" <<< "$human" || return 1
         if [ "$state" = disabled ]; then
-            grep -Fq 'machine-limit：已停用' <<< "$human" || return 1
+            grep -Fq '限制执行：已停用，超额处理是 整机限速 50 kbit/s' <<< "$human" || return 1
         else
             grep -Fq '限制执行：已启用，超额处理是 整机限速 50 kbit/s' <<< "$human" || return 1
         fi
@@ -369,7 +369,7 @@ test_ntc224_grace_and_pause_copy_follow_action() {
                 printf '%s %s: explain record does not say %s\n' "$limit_mode" "$state" "$action" >&2
                 status=1
             fi
-            if ! grep -Fq "检查完成：本期已用 500 GB / 阈值 499 GB，$line。" "$work/check.txt"; then
+            if ! grep -Fq "检查完成：本期已用 500 GB / 触发线 499 GB，$line。" "$work/check.txt"; then
                 printf '%s %s: check does not say %s\n' "$limit_mode" "$state" "$action" >&2
                 status=1
             fi

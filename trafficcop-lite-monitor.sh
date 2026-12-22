@@ -6436,7 +6436,7 @@ monitor_check_now() {
         if [ "$status" = normal ]; then
             ui_ok "检查完成：本期已用 $usage $unit，触发线 $threshold $unit，没有超。"
         else
-            text="本期已用 $usage $unit / 阈值 $threshold $unit，$(usage_status_label "$status" "${LIMIT_MODE:-}")"
+            text="本期已用 $usage $unit / 触发线 $threshold $unit，$(usage_status_label "$status" "${LIMIT_MODE:-}")"
             [ "$status" != limited ] || text+=" ${LIMIT_SPEED:-20} kbit/s"
             ui_warn "检查完成：$text。"
         fi
@@ -6833,7 +6833,7 @@ explain_print_human() {
         action_text='整机关机'
     fi
     if [ "${DISABLED:-false}" = true ]; then
-        printf 'machine-limit：已停用；配置的超额动作：%s\n' "$action_text"
+        printf '限制执行：已停用，超额处理是 %s\n' "$action_text"
     else
         printf '限制执行：已启用，超额处理是 %s\n' "$action_text"
     fi

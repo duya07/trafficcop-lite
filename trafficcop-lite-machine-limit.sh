@@ -988,13 +988,15 @@ ntc_tg_warn_percents() {
 
 # 综合状态（主菜单仪表盘与「状态详情」共用，按优先级取第一条）。
 # $1=已停用 $2=能读取 root crontab $3=监控定时任务存在（三者取 true/false） $4=健康文件
-# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情]
+# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情] [$10=LIMIT_MODE]
 # 输出一行：级别<TAB>状态词<TAB>说明。级别为 ok|warn|err|off（调用方据此选颜色），说明可能为空。
 ntc_overall_status() {
-    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线'
+    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线' during_grace='不限速'
     if [ "${9:-}" = --json ]; then
         cron_detail='无法读取 root crontab'
         threshold_label='阈值'
+    elif [ "${10:-}" = shutdown ]; then
+        during_grace='不关机'
     fi
     if [ "$1" = true ]; then
         printf 'off\t○ 已停用\t不统计也不限速（在「限制执行」里启用）\n'
@@ -1012,9 +1014,9 @@ ntc_overall_status() {
             *:shutdown_external) printf 'warn\t! 已有关机计划\t系统里已有其他程序安排的关机\n' ;;
             *:grace)
                 if [[ "${7:-}" =~ ^[1-9][0-9]*$ ]] && hhmm=$(date -d "@$7" '+%m-%d %H:%M' 2>/dev/null); then
-                    printf 'warn\t● 宽限中\t到 %s，期间只统计、不限速\n' "$hhmm"
+                    printf 'warn\t● 宽限中\t到 %s，期间只统计、%s\n' "$hhmm" "$during_grace"
                 else
-                    printf 'warn\t● 宽限中\t期间只统计、不限速\n'
+                    printf 'warn\t● 宽限中\t期间只统计、%s\n' "$during_grace"
                 fi
                 ;;
             *:paused) printf 'warn\t● 已暂停限制\t流量照常统计（在「限制执行」里恢复）\n' ;;
@@ -1388,7 +1390,7 @@ enable_machine_limit() {
     local config_tmp="${CONFIG_FILE}.tmp.$$"
     local had_enforcement=false
     local activation_from_disabled=false
-    local keep_label="" state_text enf_mode enf_until
+    local keep_label="" state_text enf_mode enf_until during_grace='不限速'
 
     if [ "${1:-}" = "--from-disabled-restore" ]; then
         activation_from_disabled=true
@@ -1459,10 +1461,11 @@ enable_machine_limit() {
         ntc_operation_log machine-enable failure
         return 1
     fi
+    [ "$(ntc_kv "$CONFIG_FILE" LIMIT_MODE)" != shutdown ] || during_grace='不关机'
     if [ -n "$keep_label" ]; then
         ui_ok "当前的${keep_label}保持不变（要恢复限制请选「恢复限制」，或运行 sudo ntc resume）。"
     else
-        ui_ok "已设置 10 分钟启用宽限：期间只统计、不限速。"
+        ui_ok "已设置 10 分钟启用宽限：期间只统计、$during_grace。"
     fi
 
     # 2. 旧 TC/关机状态已撤销后，再恢复配置文件（移除 DISABLED 标记）。
@@ -1515,7 +1518,7 @@ enable_machine_limit() {
     if [ -n "$keep_label" ]; then
         ui_ok "流量监控已启用：每分钟检查一次；当前的${keep_label}保持不变。"
     else
-        ui_ok "流量监控已启用：每分钟检查一次；接下来 10 分钟只统计、不限速。"
+        ui_ok "流量监控已启用：每分钟检查一次；接下来 10 分钟只统计、$during_grace。"
     fi
     ntc_operation_log machine-enable success
 }
@@ -1889,7 +1892,7 @@ machine_status_collect() {
         MS_LEVEL=off MS_WORD="○ 尚未配置" MS_DETAIL="运行 sudo ntc config 开始"
     else
         IFS=$'\t' read -r MS_LEVEL MS_WORD MS_DETAIL < <(ntc_overall_status "$MS_DISABLED" "$MS_CRON_OK" \
-            "$MS_CRON_ENTRY" "$WORK_DIR/monitor_health" "$usage_status" "$MS_SPEED" "$MS_ENF_UNTIL" "$MS_NOW")
+            "$MS_CRON_ENTRY" "$WORK_DIR/monitor_health" "$usage_status" "$MS_SPEED" "$MS_ENF_UNTIL" "$MS_NOW" "" "$MS_LIMIT_MODE")
     fi
 
     # 执行控制的说法：MS_ENF_BRIEF 用于标题，MS_ENF_TEXT 用于状态行。
@@ -2236,7 +2239,7 @@ show_machine_usage() {
   --disable           停用流量监控：不统计、不限速、不关机（配置先备份）
   --pause             暂停限制，流量照常统计
   --resume            恢复限制
-  --grace 分钟        宽限一段时间（1-1440），期间只统计、不限速
+  --grace 分钟        宽限一段时间（1-1440），期间只统计、不限速也不关机
   --boot-grace 分钟   开机宽限（0-1440，0 = 开机后立即限速；只对整机限速有效）
   --clear-tc          立即解除 NTC 当前的整机限速（仍超额时下一分钟会再次限速）
   -h, --help          显示本帮助

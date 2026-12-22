@@ -6583,6 +6583,42 @@ test_tg20_daily_report_content() {
     grep -Fxq '执行阈值：499 GB' <<< "$out"
 }
 
+# 日报的宽限状态跟随超额处理：关机写“暂不关机”，整机限速写“暂不限速”；暂停的说法两种模式相同。
+# shellcheck disable=SC2034,SC2317,SC2329
+test_ntc224_daily_report_grace_follows_action() {
+    local work now out limit_mode action status=0
+    work=$(mktemp -d "$TEST_ROOT/ntc224-report-grace.XXXXXX") || return 1
+    export TZ=UTC
+    WORK_DIR="$work"
+    MACHINE_NAME=my-vps
+    tg20_load build_daily_report_message threshold_line limit_action_text traffic_period_lines \
+        traffic_status_label || return 1
+    CURRENT_TRAFFIC_PERIOD_START=2026-11-01
+    CURRENT_TRAFFIC_PERIOD_END=2026-11-30
+    CURRENT_TRAFFIC_USAGE=499.5
+    CURRENT_TRAFFIC_LIMIT=500
+    CURRENT_TRAFFIC_THRESHOLD=499
+    CURRENT_TRAFFIC_UNIT=GB
+    now=$(date -d '2026-11-11 00:00:00' +%s) || return 1
+    for limit_mode in shutdown tc; do
+        case "$limit_mode" in
+            shutdown) action='暂不关机' ;;
+            tc) action='暂不限速' ;;
+        esac
+        printf '%s\n' "LIMIT_MODE=$limit_mode" LIMIT_SPEED=50 > "$work/traffic_monitor_config.txt"
+        CURRENT_TRAFFIC_STATUS=grace
+        out=$(build_daily_report_message "$now") || return 1
+        if ! grep -Fxq "执行状态：宽限中（$action）" <<< "$out"; then
+            printf '%s daily report does not say %s\n' "$limit_mode" "$action" >&2
+            status=1
+        fi
+        CURRENT_TRAFFIC_STATUS=paused
+        out=$(build_daily_report_message "$now") || return 1
+        grep -Fxq '执行状态：已暂停限制（只统计）' <<< "$out" || return 1
+    done
+    return "$status"
+}
+
 # B7：定时日报先记「今天已发」再发送：没到时间不发；发送失败撤回记录、下次重试；记录写不进去时不发（宁可不发，
 # 也不每分钟重复）；监控还没有数据时每分钟重试，但只在设定的那一分钟记一行日志。
 # --report / 菜单「立即发送一次日报」不动这条记录，各种结果如实提示。
@@ -6691,6 +6727,7 @@ run_test 'Telegram enable/disable report every failed step truthfully (2.0)' tes
 run_test 'Telegram setup and bot settings confirm before saving, EOF saves nothing (2.0)' test_tg20_setup_and_bot_flows_confirm_before_saving
 run_test 'Telegram report time and warning levels edit only the config (2.0)' test_tg20_schedule_and_warn_edits
 run_test 'Telegram daily report shows percent, threshold, period, days left and forecast (2.0)' test_tg20_daily_report_content
+run_test 'Telegram daily report grace status follows the configured action' test_ntc224_daily_report_grace_follows_action
 run_test 'Telegram cron daily report records before sending, manual report keeps the record (2.0)' test_tg20_daily_report_schedule_and_manual
 # ── end 2.0 telegram ──
 
@@ -7082,6 +7119,105 @@ test_ntc224_machine_grace_and_resume_follow_action() {
             status=1
         fi
     done
+    return "$status"
+}
+
+# 启用提示、「限制执行」状态和帮助里的宽限说法：关机写“不关机”，整机限速写“不限速”，帮助两样都写。
+# shellcheck disable=SC2034,SC2209,SC2317,SC2329
+test_ntc224_enable_and_status_grace_follow_action() {
+    local work limit_mode action other disabled line now status=0
+    work=$(mktemp -d "$TEST_ROOT/ntc224-enable-grace.XXXXXX") || return 1
+    export TZ=UTC
+    WORK_DIR="$work"
+    COLUMNS=200   # 整句断言：把折行宽度设宽，不受调用环境里 COLUMNS 的影响
+    CONFIG_FILE="$work/config"
+    ENFORCEMENT_STATE_FILE="$work/enforcement"
+    TC_STATE_FILE="$work/tc-state"
+    SCRIPT_PATH="$work/monitor.sh"
+    printf '%s\n' '#!/bin/bash' > "$SCRIPT_PATH"
+    ml_load write_enforcement_state_file begin_enable_grace rollback_enable_machine_limit enable_rollback_state_text \
+        enable_machine_limit machine_status_collect show_machine_usage
+    now=$(command date -d '2026-12-04 12:00:00' +%s) || return 1
+    date() {
+        if [ "$*" = +%s ]; then printf '%s\n' "$now"; else command date "$@"; fi
+    }
+    acquire_monitor_cleanup_lock() { :; }
+    release_monitor_cleanup_lock() { :; }
+    clear_tc_rules() { :; }
+    cancel_owned_shutdown() { :; }
+    clear_tc_rules_with_lock() { :; }
+    bash() { printf '%s\n' '  ✓ 检查完成'; }
+    add_cron_job() { :; }
+    read_root_crontab_locked() { printf '%s\n' "* * * * * $SCRIPT_PATH --run >/dev/null 2>&1 # TrafficCop-Lite Monitor"; }
+    printf '%s\n' HEALTH=ok REASON= "UPDATED_EPOCH=$now" > "$work/monitor_health"
+    printf '%s\n' STATUS=grace > "$work/current_traffic_state"
+
+    for limit_mode in shutdown tc; do
+        case "$limit_mode" in
+            shutdown) action='不关机' other='不限速' ;;
+            tc) action='不限速' other='不关机' ;;
+        esac
+        for disabled in true false; do
+            printf '%s\n' "LIMIT_MODE=$limit_mode" LIMIT_SPEED=50 > "$CONFIG_FILE"
+            [ "$disabled" = false ] || printf '%s\n' DISABLED=true >> "$CONFIG_FILE"
+            rm -f "$ENFORCEMENT_STATE_FILE"
+            enable_machine_limit > "$work/out" 2>&1 || return 1
+            for line in "已设置 10 分钟启用宽限：期间只统计、$action。" \
+                "流量监控已启用：每分钟检查一次；接下来 10 分钟只统计、$action。"; do
+                if ! grep -Fq "$line" "$work/out"; then
+                    printf '%s enable (disabled=%s) is missing: %s\n' "$limit_mode" "$disabled" "$line" >&2
+                    status=1
+                fi
+            done
+            if grep -Fq "$other" "$work/out"; then
+                printf '%s enable still says %s\n' "$limit_mode" "$other" >&2
+                status=1
+            fi
+        done
+        machine_status_collect || return 1
+        if [ "$MS_DETAIL" != "到 12-04 12:10，期间只统计、$action" ]; then
+            printf '%s machine-limit status says: %s\n' "$limit_mode" "$MS_DETAIL" >&2
+            status=1
+        fi
+    done
+    show_machine_usage > "$work/help" || return 1
+    if ! grep -Fxq '  --grace 分钟        宽限一段时间（1-1440），期间只统计、不限速也不关机' "$work/help"; then
+        printf 'machine-limit help does not cover both actions\n' >&2
+        status=1
+    fi
+    return "$status"
+}
+
+# 主界面的宽限说明与 ntc 帮助同样区分超额处理。
+# shellcheck disable=SC2034,SC2209,SC2317,SC2329
+test_ntc224_dashboard_grace_follows_action() {
+    local work limit_mode action other status=0
+    work=$(mktemp -d "$TEST_ROOT/ntc224-dashboard-grace.XXXXXX") || return 1
+    export TZ=UTC
+    COLUMNS=120
+    setup_dashboard_case "$work" || return 1
+    load_function "$ROOT_DIR/trafficcop-lite.sh" show_usage || return 1
+    printf '%s\n' STATUS=grace USAGE=99.5 LIMIT_THRESHOLD=99 PERIOD_START=2026-11-01 PERIOD_END=2026-11-30 \
+        "UPDATED_EPOCH=$(date +%s)" > "$work/current_traffic_state"
+    printf '%s\n' MODE=grace UNTIL_EPOCH=4102444800 REASON=manual > "$ENFORCEMENT_STATE_FILE"
+    for limit_mode in shutdown tc; do
+        case "$limit_mode" in
+            shutdown) action='不关机' other='不限速' ;;
+            tc) action='不限速' other='不关机' ;;
+        esac
+        printf '%s\n' "LIMIT_MODE=$limit_mode" LIMIT_SPEED=50 TRAFFIC_MODE=total TRAFFIC_PERIOD=monthly TRAFFIC_LIMIT=100 \
+            TRAFFIC_TOLERANCE=1 PERIOD_START_DAY=1 TRAFFIC_UNIT=decimal MAIN_INTERFACE=eth0 > "$work/traffic_monitor_config.txt"
+        show_dashboard > "$work/output" 2>&1 || return 1
+        if ! grep -Fq "到 01-01 00:00，期间只统计、$action" "$work/output" || grep -Fq "$other" "$work/output"; then
+            printf '%s dashboard does not say %s\n' "$limit_mode" "$action" >&2
+            status=1
+        fi
+    done
+    show_usage > "$work/help" || return 1
+    if ! grep -Fxq '  grace <分钟>               宽限一段时间，期间只统计、不限速也不关机' "$work/help"; then
+        printf 'ntc help does not cover both actions\n' >&2
+        status=1
+    fi
     return "$status"
 }
 
@@ -7763,6 +7899,8 @@ run_test 'machine-limit keeps v2.13 as the first version marker (2.0)' test_ml_v
 run_test 'machine-limit CLI rejects bad arguments with exit 2 before touching state (2.0)' test_ml_cli_rejects_bad_arguments
 run_test 'machine-limit CLI actions never read stdin (2.0)' test_ml_cli_dispatch_never_reads_stdin
 run_test 'machine-limit CLI and menu describe grace and resume for the configured action' test_ntc224_machine_grace_and_resume_follow_action
+run_test 'machine-limit enable, status and help describe grace for the configured action' test_ntc224_enable_and_status_grace_follow_action
+run_test 'main dashboard and help describe grace for the configured action' test_ntc224_dashboard_grace_follows_action
 run_test 'machine-limit --grace/--pause/--resume/--boot-grace write the expected state (2.0)' test_ml_cli_actions_write_state
 run_test 'machine-limit --clear-tc explains that the next check may limit again (2.0)' test_ml_clear_tc_explains_relimit
 run_test 'machine-limit enable runs monitor --check instead of --run (2.0)' test_ml_enable_runs_check_instead_of_run

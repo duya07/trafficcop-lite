@@ -690,13 +690,15 @@ ntc_tg_warn_percents() {
 
 # 综合状态（主菜单仪表盘与「状态详情」共用，按优先级取第一条）。
 # $1=已停用 $2=能读取 root crontab $3=监控定时任务存在（三者取 true/false） $4=健康文件
-# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情]
+# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情] [$10=LIMIT_MODE]
 # 输出一行：级别<TAB>状态词<TAB>说明。级别为 ok|warn|err|off（调用方据此选颜色），说明可能为空。
 ntc_overall_status() {
-    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线'
+    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线' during_grace='不限速'
     if [ "${9:-}" = --json ]; then
         cron_detail='无法读取 root crontab'
         threshold_label='阈值'
+    elif [ "${10:-}" = shutdown ]; then
+        during_grace='不关机'
     fi
     if [ "$1" = true ]; then
         printf 'off\t○ 已停用\t不统计也不限速（在「限制执行」里启用）\n'
@@ -714,9 +716,9 @@ ntc_overall_status() {
             *:shutdown_external) printf 'warn\t! 已有关机计划\t系统里已有其他程序安排的关机\n' ;;
             *:grace)
                 if [[ "${7:-}" =~ ^[1-9][0-9]*$ ]] && hhmm=$(date -d "@$7" '+%m-%d %H:%M' 2>/dev/null); then
-                    printf 'warn\t● 宽限中\t到 %s，期间只统计、不限速\n' "$hhmm"
+                    printf 'warn\t● 宽限中\t到 %s，期间只统计、%s\n' "$hhmm" "$during_grace"
                 else
-                    printf 'warn\t● 宽限中\t期间只统计、不限速\n'
+                    printf 'warn\t● 宽限中\t期间只统计、%s\n' "$during_grace"
                 fi
                 ;;
             *:paused) printf 'warn\t● 已暂停限制\t流量照常统计（在「限制执行」里恢复）\n' ;;
@@ -6317,11 +6319,13 @@ round_state_signature() {
 }
 
 usage_status_label() {
-    case "${1:-}" in
+    local status="${1:-}" action='不限速'
+    [ "${2:-}" = shutdown ] && action='不关机'
+    case "$status" in
         normal) printf '流量正常' ;;
         limited) printf '已整机限速' ;;
-        grace) printf '宽限中，只统计不限速' ;;
-        paused) printf '已暂停限制，只统计不限速' ;;
+        grace) printf '宽限中，只统计%s' "$action" ;;
+        paused) printf '已暂停限制，只统计%s' "$action" ;;
         shutdown) printf '已安排关机' ;;
         shutdown_external) printf '系统已有其他关机计划，NTC 没有再提交关机' ;;
         *) printf '%s' "${1:-状态未知}" ;;
@@ -6432,7 +6436,7 @@ monitor_check_now() {
         if [ "$status" = normal ]; then
             ui_ok "检查完成：本期已用 $usage $unit，触发线 $threshold $unit，没有超。"
         else
-            text="本期已用 $usage $unit / 阈值 $threshold $unit，$(usage_status_label "$status")"
+            text="本期已用 $usage $unit / 阈值 $threshold $unit，$(usage_status_label "$status" "${LIMIT_MODE:-}")"
             [ "$status" != limited ] || text+=" ${LIMIT_SPEED:-20} kbit/s"
             ui_warn "检查完成：$text。"
         fi
@@ -6535,7 +6539,7 @@ status_collect() {
         ST_LEVEL=err ST_WORD="✗ 配置有误" ST_DETAIL="$ST_CONFIG_ERROR"
     else
         IFS=$'\t' read -r ST_LEVEL ST_WORD ST_DETAIL < <(ntc_overall_status "${DISABLED:-false}" "$ST_CRON_OK" \
-            "$ST_CRON_MONITOR" "$HEALTH_STATE_FILE" "$ST_STATE_STATUS" "${LIMIT_SPEED:-}" "$ST_ENF_UNTIL" "$ST_NOW" "$output_format")
+            "$ST_CRON_MONITOR" "$HEALTH_STATE_FILE" "$ST_STATE_STATUS" "${LIMIT_SPEED:-}" "$ST_ENF_UNTIL" "$ST_NOW" "$output_format" "${LIMIT_MODE:-}")
     fi
 
     ST_TG=none ST_TG_REPORT="" ST_TG_WARN=""
@@ -6777,7 +6781,7 @@ status_print_json() {
 }
 
 explain_print_human() {
-    local unit state_text reason_text action_text
+    local unit state_text reason_text action_text during_grace='不限速'
     if ! $ST_CONFIGURED; then
         printf '尚未配置流量监控：运行 sudo ntc config 开始。\n'
         return 0
@@ -6804,7 +6808,8 @@ explain_print_human() {
         state_text='已停用'
         reason_text='配置已停用流量监控'
     elif [ "$ST_ENF_MODE" = paused ]; then
-        state_text='已暂停限制，只统计不限速'
+        [ "$LIMIT_MODE" != shutdown ] || during_grace='不关机'
+        state_text="已暂停限制，只统计$during_grace"
     elif [ "$ST_ENF_MODE" = grace ] && [[ "$ST_ENF_UNTIL" =~ ^[0-9]{1,12}$ ]]; then
         if [ "$ST_ENF_UNTIL" -gt "$ST_NOW" ]; then
             state_text="宽限中，至 $(date -d "@$ST_ENF_UNTIL" '+%F %T %Z %:z')"
@@ -6816,7 +6821,7 @@ explain_print_human() {
         reason_text=${ST_DETAIL:-根据配置与当前用量判断}
     fi
     printf '当前执行状态：%s\n原因：%s\n' "$state_text" "$reason_text"
-    printf '最近执行记录：%s\n' "$(usage_status_label "$ST_STATE_STATUS")"
+    printf '最近执行记录：%s\n' "$(usage_status_label "$ST_STATE_STATUS" "$LIMIT_MODE")"
     if [ "$LIMIT_MODE" = tc ]; then
         action_text="整机限速 ${LIMIT_SPEED} kbit/s；开机宽限 ${TC_BOOT_GRACE_MINUTES} 分钟"
         case "$ST_TC_ACTIVE" in

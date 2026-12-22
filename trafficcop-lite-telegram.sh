@@ -670,13 +670,15 @@ ntc_tg_warn_percents() {
 
 # 综合状态（主菜单仪表盘与「状态详情」共用，按优先级取第一条）。
 # $1=已停用 $2=能读取 root crontab $3=监控定时任务存在（三者取 true/false） $4=健康文件
-# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情]
+# $5=用量状态（current_traffic_state 的 STATUS） $6=限速 kbit/s $7=宽限截止 epoch [$8=当前 epoch] [$9=--json 时保留机器可读详情] [$10=LIMIT_MODE]
 # 输出一行：级别<TAB>状态词<TAB>说明。级别为 ok|warn|err|off（调用方据此选颜色），说明可能为空。
 ntc_overall_status() {
-    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线'
+    local kind text hhmm cron_detail='无法读取定时任务' threshold_label='触发线' during_grace='不限速'
     if [ "${9:-}" = --json ]; then
         cron_detail='无法读取 root crontab'
         threshold_label='阈值'
+    elif [ "${10:-}" = shutdown ]; then
+        during_grace='不关机'
     fi
     if [ "$1" = true ]; then
         printf 'off\t○ 已停用\t不统计也不限速（在「限制执行」里启用）\n'
@@ -694,9 +696,9 @@ ntc_overall_status() {
             *:shutdown_external) printf 'warn\t! 已有关机计划\t系统里已有其他程序安排的关机\n' ;;
             *:grace)
                 if [[ "${7:-}" =~ ^[1-9][0-9]*$ ]] && hhmm=$(date -d "@$7" '+%m-%d %H:%M' 2>/dev/null); then
-                    printf 'warn\t● 宽限中\t到 %s，期间只统计、不限速\n' "$hhmm"
+                    printf 'warn\t● 宽限中\t到 %s，期间只统计、%s\n' "$hhmm" "$during_grace"
                 else
-                    printf 'warn\t● 宽限中\t期间只统计、不限速\n'
+                    printf 'warn\t● 宽限中\t期间只统计、%s\n' "$during_grace"
                 fi
                 ;;
             *:paused) printf 'warn\t● 已暂停限制\t流量照常统计（在「限制执行」里恢复）\n' ;;
@@ -2642,14 +2644,20 @@ read_current_traffic_state() {
     [ -z "$period_state" ] || [ "$period_state" = "$CURRENT_TRAFFIC_PERIOD_START" ]
 }
 
-# 执行状态的说法（日报用）。
+# 执行状态的说法（日报用）；宽限的说法按流量监控配置里的超额处理区分。
 traffic_status_label() {
     case "${1:-}" in
         normal) printf '正常' ;;
         limited) printf '已限速' ;;
         shutdown) printf '已计划关机' ;;
         shutdown_external) printf '有外部关机计划' ;;
-        grace) printf '宽限中（暂不限速）' ;;
+        grace)
+            if [ "$(ntc_kv "$WORK_DIR/traffic_monitor_config.txt" LIMIT_MODE)" = shutdown ]; then
+                printf '宽限中（暂不关机）'
+            else
+                printf '宽限中（暂不限速）'
+            fi
+            ;;
         paused) printf '已暂停限制（只统计）' ;;
         *) printf '%s' "${1:-未知}" ;;
     esac

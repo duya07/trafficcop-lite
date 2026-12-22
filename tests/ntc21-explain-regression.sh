@@ -326,7 +326,68 @@ test_ntc224_status_copy_preserves_json_detail() {
     done
 }
 
+# 宽限与暂停的说法跟随超额处理：关机写“不关机”，整机限速写“不限速”；status/explain 的 JSON 详情始终是原文。
+test_ntc224_grace_and_pause_copy_follow_action() {
+    local work limit_mode state action other json_detail line surface status=0
+    local COLUMNS=120 NO_COLOR=1
+    for limit_mode in shutdown tc; do
+        case "$limit_mode" in
+            shutdown) action='不关机' other='不限速' ;;
+            tc) action='不限速' other='不关机' ;;
+        esac
+        for state in grace paused; do
+            work=$(mktemp -d "$TEST_ROOT/ntc224-copy-$limit_mode-$state.XXXXXX") || return 1
+            ntc21_explain_fixture "$work" "$state" || return 1
+            command sed -i "s/^LIMIT_MODE=.*/LIMIT_MODE=$limit_mode/" "$CONFIG_FILE" || return 1
+            main --status > "$work/status.txt" || return 1
+            main --explain > "$work/explain.txt" || return 1
+            main --status --json > "$work/status.json" || return 1
+            main --explain --json > "$work/explain.json" || return 1
+            cmp -s "$work/status.json" "$work/explain.json" || return 1
+            # 立即检查：一轮检查只换成读配置，结论由真实函数打印；日志缓冲不写任何文件。
+            round_log_begin() { ROUND_LOG_BUFFER=''; }
+            round_log_finish() { :; }
+            run_monitor_round() { read_config --read-only; }
+            monitor_check_now > "$work/check.txt" 2>&1 || return 1
+
+            if [ "$state" = grace ]; then
+                json_detail='到 11-25 12:10，期间只统计、不限速'
+                line="宽限中，只统计$action"
+                if ! grep -Fq "到 11-25 12:10，期间只统计、$action" "$work/status.txt"; then
+                    printf '%s grace: status does not say %s\n' "$limit_mode" "$action" >&2
+                    status=1
+                fi
+            else
+                json_detail='流量照常统计（在「限制执行」里恢复）'
+                line="已暂停限制，只统计$action"
+                if ! grep -Fxq "当前执行状态：$line" "$work/explain.txt"; then
+                    printf '%s paused: explain state does not say %s\n' "$limit_mode" "$action" >&2
+                    status=1
+                fi
+            fi
+            if ! grep -Fxq "最近执行记录：$line" "$work/explain.txt"; then
+                printf '%s %s: explain record does not say %s\n' "$limit_mode" "$state" "$action" >&2
+                status=1
+            fi
+            if ! grep -Fq "检查完成：本期已用 500 GB / 阈值 499 GB，$line。" "$work/check.txt"; then
+                printf '%s %s: check does not say %s\n' "$limit_mode" "$state" "$action" >&2
+                status=1
+            fi
+            for surface in status explain check; do
+                if grep -Fq "$other" "$work/$surface.txt"; then
+                    printf '%s %s: %s still says %s\n' "$limit_mode" "$state" "$surface" "$other" >&2
+                    status=1
+                fi
+            done
+            jq -e --arg detail "$json_detail" '.status.detail == $detail' "$work/status.json" >/dev/null || return 1
+            [ ! -e "$work/forbidden" ] || return 1
+        done
+    done
+    return "$status"
+}
+
 run_test 'UX status and explain keep legacy JSON details while using new terminal wording' test_ntc224_status_copy_preserves_json_detail
+run_test 'grace and pause copy in status, explain and check follows the configured action' test_ntc224_grace_and_pause_copy_follow_action
 run_root_test 'F5 public ntc explain dispatches without initializing the main or monitor work directory' test_ntc21_explain_public_cli_is_readonly
 run_test 'F5 explain normal snapshot uses the status JSON values' test_ntc21_explain_normal_snapshot
 run_test 'F5 explain limited snapshot separates records from live kernel evidence' test_ntc21_explain_limited_snapshot

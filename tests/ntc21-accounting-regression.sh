@@ -160,7 +160,7 @@ ntc224_config_cron_case() {
     crontab() {
         if [ "$#" -ne 1 ]; then return 96; fi
         if [ "$1" = -l ]; then command cat "$work/cron"; return; fi
-        case "$1" in "$TMPDIR"/*) ;; *) return 96 ;; esac
+        case "$1" in "${TMPDIR:-/tmp}"/*) ;; *) return 96 ;; esac
         printf 'attempt\n' >> "$work/cron-attempts"
         [ "$install" = success ] || return 1
         cp -- "$1" "$work/cron"

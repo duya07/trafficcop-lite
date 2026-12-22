@@ -829,7 +829,7 @@ dependency_removal_is_safe() {
     if ! command -v crontab >/dev/null 2>&1 || ! command -v pgrep >/dev/null 2>&1; then
         dependency_error '无法确认 NTC 进程或 crontab，拒绝卸载依赖。'; return 1
     fi
-    cron=$(read_current_crontab) || { dependency_error '无法读取 root crontab，拒绝卸载依赖。'; return 1; }
+    cron=$(read_current_crontab) || { dependency_error '无法读取定时任务，不卸载依赖。'; return 1; }
     if printf '%s\n' "$cron" | grep -Ev '^[[:space:]]*#' | grep -Eq 'trafficcop-lite[^[:space:]]*\.sh'; then
         dependency_error '仍有 NTC 定时任务，请先卸载。'; return 1
     fi
@@ -2859,6 +2859,7 @@ ntc_tc_status_label() {
 }
 
 show_tc_takeover_warning() {
+    ui_err "检测到当前 TC 配置可能已被其他程序修改。"
     ui_err "继续会删除现在冲突的限速配置，只重建 Dog 和 NTC 自己的规则。其他程序设置的限速不会保留。"
     ui_warn "如果那个程序还在运行，它下次启动时可能又覆盖这里的规则。建议先卸载或停用它。"
 }

@@ -2030,9 +2030,9 @@ notify_save_channel() {
     fi
     if [ -n "${NOTIFY_VALUES[${prefix}_URL]:-}" ] && ! notify_channel_configured "$channel"; then
         if [ "$channel" = webhook ]; then
-            ui_err "地址无效。Webhook 需要 HTTP 或 HTTPS 地址，且地址不能包含 \`用户名:密码@\` 这类登录信息、空白或换行。"
+            ui_err "地址无效。Webhook 需要 HTTP 或 HTTPS 地址，且地址不能包含 用户名:密码@ 这类登录信息、空白或换行。"
         else
-            ui_err "地址无效。该渠道需要 HTTPS 地址，且地址不能包含 \`用户名:密码@\` 这类登录信息、空白或换行。"
+            ui_err "地址无效。该渠道需要 HTTPS 地址，且地址不能包含 用户名:密码@ 这类登录信息、空白或换行。"
         fi
         return 1
     fi

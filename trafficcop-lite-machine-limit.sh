@@ -2129,7 +2129,7 @@ show_detailed_status() {
 
     printf '\n   %b%s%b\n' "$DIM" "相关定时任务" "$NC"
     if ! cron_detail=$(read_root_crontab_locked 2>/dev/null); then
-        ui_warn "无法读取 root crontab，无法列出定时任务。"
+        ui_warn "无法读取定时任务，列不出来。"
     else
         lines=$(awk -v dir="$WORK_DIR" '!/^[[:space:]]*#/ && index($0, dir) { print "    " $0 }' <<< "$cron_detail")
         if [ -n "$lines" ]; then printf '%s\n' "$lines"; else ui_note "没有相关定时任务。"; fi

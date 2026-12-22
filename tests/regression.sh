@@ -3659,6 +3659,17 @@ test_tc_recovery_menu_requires_confirm_only_for_conflict() {
     ! grep -Fq 'AUTO_RECOVERY_ENABLED' <<< "$automatic_output"
 }
 
+# 冲突提示必须先说明检测到外部修改，再给出处理范围和建议。
+# shellcheck disable=SC2034,SC2209,SC2317,SC2329
+test_ntc224_tc_takeover_warning_has_context() {
+    local out
+    load_function "$ROOT_DIR/trafficcop-lite.sh" show_tc_takeover_warning || return 1
+    out=$(show_tc_takeover_warning 2>&1) || return 1
+    grep -Fq '检测到当前 TC 配置可能已被其他程序修改。' <<< "$out" || return 1
+    grep -Fq '继续会删除现在冲突的限速配置，只重建 Dog 和 NTC 自己的规则。其他程序设置的限速不会保留。' <<< "$out" || return 1
+    grep -Fq '如果那个程序还在运行，它下次启动时可能又覆盖这里的规则。建议先卸载或停用它。' <<< "$out" || return 1
+}
+
 # shellcheck disable=SC2034,SC2209,SC2317,SC2329
 test_tc_boot_rebuild_requires_a_known_state_schema() {
     TC_STATE_SCHEMA='traffic-tools-unified-htb-v1'
@@ -4436,6 +4447,7 @@ run_test 'TC auto recovery refuses a foreign root with owned state' test_tc_auto
 run_test 'shared TC recovery service remains disabled until explicitly enabled' test_shared_recovery_service_is_opt_in
 run_test 'TC recovery waits briefly for the monitor lock' test_tc_recovery_waits_for_monitor_lock
 run_test 'TC recovery menu confirms takeover only after detecting a conflict' test_tc_recovery_menu_requires_confirm_only_for_conflict
+run_test 'TC takeover warning explains external changes before its actions' test_ntc224_tc_takeover_warning_has_context
 run_test 'TC boot rebuild accepts only known state schemas' test_tc_boot_rebuild_requires_a_known_state_schema
 run_test 'TC cleanup preserves an invalid state without an interface' test_tc_clear_preserves_state_without_an_interface
 run_test 'TC manual recovery rejects an unreadable Dog config without mutation' test_tc_manual_recovery_rejects_an_unreadable_dog_config

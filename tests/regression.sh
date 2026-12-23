@@ -2454,6 +2454,35 @@ test_monitor_writes_health_state() {
     [ "$(grep '^REASON=' "$HEALTH_STATE_FILE" | wc -c)" -le 208 ]
 }
 
+# 自建加速源会给脚本里的 GitHub 地址加上自己的前缀：还原后与发布版一致就放行，其他改动照样拒绝。
+# 用改写后的脚本再验一遍，保证经加速源装上的版本下次还能更新。
+# shellcheck disable=SC2016
+test_update_accepts_source_prefix_rewrite() {
+    local work source prefix='https://proxy.example.invalid/' base name=trafficcop-lite.sh
+    work=$(mktemp -d "$TEST_ROOT/source-prefix.XXXXXX") || return 1
+    base="${prefix}https://raw.githubusercontent.com/duya07/trafficcop-lite/main"
+    command sed -E "s#([\"'])(https://(raw\.githubusercontent|github)\.com/)#\\1${prefix}\\2#g" \
+        "$ROOT_DIR/$name" > "$work/$name" || return 1
+    ! cmp -s "$ROOT_DIR/$name" "$work/$name" || return 1
+    bash -n "$work/$name" || return 1
+    cp "$work/$name" "$work/tampered" && printf '%s\n' '# changed' >> "$work/tampered" || return 1
+    RED='' NC=''
+    for source in "$ROOT_DIR/$name" "$work/$name"; do
+        load_function "$source" verify_release_file || return 1
+        verify_release_file "$name" "$ROOT_DIR/$name" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
+        verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
+        ! verify_release_file "$name" "$work/tampered" "$ROOT_DIR/SHA256SUMS" "$base" 2>/dev/null || return 1
+        # 不是本次所用源的前缀，不放行。
+        ! verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" \
+            https://raw.githubusercontent.com/duya07/trafficcop-lite/main 2>/dev/null || return 1
+        ! verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" \
+            https://other.invalid/https://raw.githubusercontent.com/duya07/trafficcop-lite/main 2>/dev/null || return 1
+    done
+    # 更新与单组件下载都要把所用的源传给校验。
+    extract_function "$ROOT_DIR/$name" update_scripts_locked | grep -Fq '"$sums_file" "$update_base"' || return 1
+    extract_function "$ROOT_DIR/$name" download_component | grep -Fq '"$sums_file" "$RAW_BASE"'
+}
+
 test_repository_sha256sums_match_scripts() {
     (cd "$ROOT_DIR" && sha256sum -c --quiet SHA256SUMS) || return 1
     [ "$(awk '{print $2}' "$ROOT_DIR/SHA256SUMS" | LC_ALL=C sort | paste -sd ' ')" = \
@@ -4468,6 +4497,7 @@ run_test 'Telegram plain config round-trips special values' test_telegram_plain_
 run_test 'Telegram token is absent from curl arguments' test_telegram_token_is_not_in_curl_arguments
 run_test 'component download rejects versionless responses' test_component_download_rejects_versionless_body
 run_test 'update rejects checksum mismatch and missing SHA256SUMS' test_update_rejects_checksum_mismatch_and_missing_sums
+run_test 'update accepts only the prefix added by the source in use' test_update_accepts_source_prefix_rewrite
 run_test 'repository SHA256SUMS matches the four scripts' test_repository_sha256sums_match_scripts
 run_test 'Telegram monitor-health alerts are rate limited and announce recovery' test_telegram_monitor_health_alerts
 run_test 'monitor writes a single-line health state' test_monitor_writes_health_state

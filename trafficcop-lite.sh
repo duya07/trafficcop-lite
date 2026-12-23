@@ -1774,16 +1774,26 @@ fetch_release_sums() {
     return 1
 }
 
+# 自建加速源（形如 https://代理/https://raw.githubusercontent.com/…）会给脚本里的 GitHub 地址加上自己的前缀，
+# 属于正常行为：哈希不符时去掉本次所用源（$4）的前缀再比一次，其余任何改动仍然拒绝。
+# 这里不要写引号紧跟完整 GitHub 地址的字符串，否则会被加速源一并改写。
 verify_release_file() {
-    local name="$1" file="$2" sums="$3" want got
+    local name="$1" file="$2" sums="$3" base="${4:-}" want got prefix pattern
     want=$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1; exit }' "$sums" 2>/dev/null)
     if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
         echo -e "${RED}SHA256SUMS 中没有 $name，已取消。${NC}" >&2
         return 1
     fi
     got=$(sha256sum "$file" 2>/dev/null | awk '{print $1}')
+    prefix="${base%https://*}"
+    if [ "$want" != "$got" ] && [ -n "$prefix" ] && [ "$prefix" != "$base" ]; then
+        pattern=$(printf '%s' "$prefix" | sed 's/[][\.*^$|]/\\&/g')
+        if [ "$(sed "s|${pattern}https://|https://|g" "$file" 2>/dev/null | sha256sum | awk '{print $1}')" = "$want" ]; then
+            return 0
+        fi
+    fi
     if [ "$want" != "$got" ]; then
-        echo -e "${RED}$name 校验失败（期望 $want，实际 ${got:-无}）。可能是 CDN 缓存尚未同步，请稍后重试；已取消。${NC}" >&2
+        echo -e "${RED}$name 校验失败（期望 $want，实际 ${got:-无}）。可能是下载源的缓存还没更新，也可能是内容被改动；可稍后重试或换一条下载线路。已取消。${NC}" >&2
         return 1
     fi
 }
@@ -1803,7 +1813,7 @@ download_component() {
     fi
     local sums_file="$WORK_DIR/.SHA256SUMS.$$"
     if ! fetch_release_sums "$RAW_BASE" "$sums_file" ||
-       ! verify_release_file "$script_name" "$tmp_file" "$sums_file"; then
+       ! verify_release_file "$script_name" "$tmp_file" "$sums_file" "$RAW_BASE"; then
         rm -f "$tmp_file" "$sums_file" 2>/dev/null || true
         return 1
     fi
@@ -2156,7 +2166,7 @@ update_scripts_locked() {
             return 1
         fi
 
-        if ! verify_release_file "$script_name" "$tmp_file" "$sums_file"; then
+        if ! verify_release_file "$script_name" "$tmp_file" "$sums_file" "$update_base"; then
             rm -f "${temp_files[@]}" "$tmp_file" 2>/dev/null || true
             ntc_operation_log update failure
             return 1

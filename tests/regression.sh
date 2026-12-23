@@ -2458,26 +2458,34 @@ test_monitor_writes_health_state() {
 # 用改写后的脚本再验一遍，保证经加速源装上的版本下次还能更新。
 # shellcheck disable=SC2016
 test_update_accepts_source_prefix_rewrite() {
-    local work source prefix='https://proxy.example.invalid/' base name=trafficcop-lite.sh
+    local work source prefix='https://proxy.example.invalid/' base name=trafficcop-lite.sh direct
     work=$(mktemp -d "$TEST_ROOT/source-prefix.XXXXXX") || return 1
     base="${prefix}https://raw.githubusercontent.com/duya07/trafficcop-lite/main"
+    direct=https://raw.githubusercontent.com/duya07/trafficcop-lite/main
+    # 常见加速源只改引号后紧跟的完整地址：发布版里不能有这种写法，旧版更新器才能直接通过校验。
     command sed -E "s#([\"'])(https://(raw\.githubusercontent|github)\.com/)#\\1${prefix}\\2#g" \
-        "$ROOT_DIR/$name" > "$work/$name" || return 1
+        "$ROOT_DIR/$name" | cmp -s - "$ROOT_DIR/$name" || { echo 'release script is changed by a common proxy' >&2; return 1; }
+    # 改写所有地址的加速源：校验通过后，文件必须已还原成发布版原文。
+    command sed -E "s#https://(raw\.githubusercontent|github)\.com/#${prefix}&#g" "$ROOT_DIR/$name" > "$work/$name" || return 1
     ! cmp -s "$ROOT_DIR/$name" "$work/$name" || return 1
     bash -n "$work/$name" || return 1
-    cp "$work/$name" "$work/tampered" && printf '%s\n' '# changed' >> "$work/tampered" || return 1
     RED='' NC=''
     for source in "$ROOT_DIR/$name" "$work/$name"; do
         load_function "$source" verify_release_file || return 1
-        verify_release_file "$name" "$ROOT_DIR/$name" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
-        verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
-        ! verify_release_file "$name" "$work/tampered" "$ROOT_DIR/SHA256SUMS" "$base" 2>/dev/null || return 1
+        cp "$ROOT_DIR/$name" "$work/file" || return 1
+        verify_release_file "$name" "$work/file" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
+        cp "$work/$name" "$work/file" || return 1
+        verify_release_file "$name" "$work/file" "$ROOT_DIR/SHA256SUMS" "$base" || return 1
+        cmp -s "$ROOT_DIR/$name" "$work/file" || { echo 'accepted file was not restored' >&2; return 1; }
+        cp "$work/$name" "$work/file" && printf '%s\n' '# changed' >> "$work/file" || return 1
+        ! verify_release_file "$name" "$work/file" "$ROOT_DIR/SHA256SUMS" "$base" 2>/dev/null || return 1
         # 不是本次所用源的前缀，不放行。
-        ! verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" \
-            https://raw.githubusercontent.com/duya07/trafficcop-lite/main 2>/dev/null || return 1
-        ! verify_release_file "$name" "$work/$name" "$ROOT_DIR/SHA256SUMS" \
-            https://other.invalid/https://raw.githubusercontent.com/duya07/trafficcop-lite/main 2>/dev/null || return 1
+        cp "$work/$name" "$work/file" || return 1
+        ! verify_release_file "$name" "$work/file" "$ROOT_DIR/SHA256SUMS" "$direct" 2>/dev/null || return 1
+        ! verify_release_file "$name" "$work/file" "$ROOT_DIR/SHA256SUMS" "https://other.invalid/$direct" 2>/dev/null || return 1
     done
+    # 菜单里的「直连 GitHub」拼出来必须是不带前缀的地址。
+    [ "$(REPO=duya07/trafficcop-lite BRANCH=main bash -c "$(grep -E '^UPDATE_(RAW_HOST|DIRECT_BASE)=' "$ROOT_DIR/$name")"'; printf %s "$UPDATE_DIRECT_BASE"')" = "$direct" ] || return 1
     # 更新与单组件下载都要把所用的源传给校验。
     extract_function "$ROOT_DIR/$name" update_scripts_locked | grep -Fq '"$sums_file" "$update_base"' || return 1
     extract_function "$ROOT_DIR/$name" download_component | grep -Fq '"$sums_file" "$RAW_BASE"'

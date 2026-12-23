@@ -1789,7 +1789,9 @@ verify_release_file() {
     if [ "$want" != "$got" ] && [ -n "$prefix" ] && [ "$prefix" != "$base" ]; then
         pattern=$(printf '%s' "$prefix" | sed 's/[][\.*^$|]/\\&/g')
         if [ "$(sed "s|${pattern}https://|https://|g" "$file" 2>/dev/null | sha256sum | awk '{print $1}')" = "$want" ]; then
-            return 0
+            # 装进去的必须是发布版原文，否则「直连 GitHub」的地址也会带上加速源。
+            sed -i "s|${pattern}https://|https://|g" "$file" || return 1
+            got=$(sha256sum "$file" 2>/dev/null | awk '{print $1}')
         fi
     fi
     if [ "$want" != "$got" ]; then
@@ -2478,8 +2480,10 @@ cancel_shutdown_interactive() {
 }
 
 # ── 2.0 界面：仪表盘、主菜单、子菜单与命令行 ───────────────────────────────
-UPDATE_DIRECT_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
-UPDATE_PROXY_BASE="https://v6.gh-proxy.org/https://raw.githubusercontent.com/${REPO}/${BRANCH}"
+# 主机名单独存放：写成完整地址会被自建加速源改写，「直连」就变成走加速源。
+UPDATE_RAW_HOST="raw.githubusercontent.com"
+UPDATE_DIRECT_BASE="https://${UPDATE_RAW_HOST}/${REPO}/${BRANCH}"
+UPDATE_PROXY_BASE="https://v6.gh-proxy.org/https://${UPDATE_RAW_HOST}/${REPO}/${BRANCH}"
 # 主菜单：1–5 流量监控，6–10 系统维护（两列时编号竖排）。
 MAIN_MENU_LABELS=(状态详情 修改监控配置 限制执行 "Telegram 通知" 立即检查一次 查看日志 "更新 NTC" 依赖管理 "限速冲突与开机恢复" "卸载 NTC")
 MAIN_MENU_SPLIT=5

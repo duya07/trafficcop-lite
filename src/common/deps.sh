@@ -28,6 +28,7 @@ dependency_tools_available() {
                 python3 -c 'import ctypes; ctypes.CDLL("libnetfilter_queue.so.1")' >/dev/null 2>&1 || return 1
                 ;;
             tc) [ -n "$(find_tc_bin)" ] || return 1 ;;
+            flock) flock_supports_wait || return 1 ;;
             *) command -v "$tool" >/dev/null 2>&1 || return 1 ;;
         esac
     done

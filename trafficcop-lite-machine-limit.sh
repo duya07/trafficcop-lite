@@ -4,7 +4,7 @@
 # NTC「限制执行」组件：启用/停用流量监控、宽限、暂停与恢复限制、开机宽限。
 # 上一行的组件版本号供 1.x 更新器判断升降级（只增不减，必须是全文件第一处版本号）；
 # SCRIPT_VERSION 只用于显示。
-SCRIPT_VERSION="2.2.6"
+SCRIPT_VERSION="2.2.7"
 
 WORK_DIR="/etc/trafficcop-lite"
 CONFIG_FILE="$WORK_DIR/traffic_monitor_config.txt"
@@ -731,6 +731,23 @@ ui_level_color() {
 }
 # <<< ntc-common:ui <<<
 
+# >>> ntc-common:flock >>>
+# 本区块由 tools/sync-common.sh 根据 src/common/flock.sh 生成，请改源文件后运行该脚本，勿直接修改。
+# 光有 flock 命令不够：busybox 自带的不支持 -w。用共享锁试一次，不会与任何 NTC 锁冲突。
+flock_supports_wait() {
+    command -v flock >/dev/null 2>&1 && flock -s -w 1 0 </dev/null >/dev/null 2>&1
+}
+
+# 加锁失败时用：flock 本身不能用就直说，否则显示 $1（锁被占用等原因）。
+flock_error() {
+    if flock_supports_wait; then
+        ui_err "$1"
+    else
+        ui_err "系统里没有可用的 flock（自带的精简版不支持 -w），NTC 无法加锁。请先安装完整版，Alpine 运行：apk add flock"
+    fi
+}
+# <<< ntc-common:flock <<<
+
 # >>> ntc-common:input >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/input.sh 生成，请改源文件后运行该脚本，勿直接修改。
 # ── 输入：读到 EOF 一律视为取消（返回 1），数字一律按十进制解析（允许前导零）─────────
@@ -1031,9 +1048,10 @@ ntc_overall_status() {
 machine_require_dependencies() {
     local mode="${1:-interactive}" command_name entry="$WORK_DIR/trafficcop-lite.sh" perms
     local missing=()
-    for command_name in vnstat jq bc ip crontab flock curl tac pgrep pkill; do
+    for command_name in vnstat jq bc ip crontab curl tac pgrep pkill; do
         command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
     done
+    flock_supports_wait || missing+=(flock)
     [ -n "$(find_tc_bin)" ] || missing+=(tc)
     if ! { [ -s /etc/ssl/certs/ca-certificates.crt ] && [ -r /etc/ssl/certs/ca-certificates.crt ]; } &&
        ! { [ -s /etc/ssl/cert.pem ] && [ -r /etc/ssl/cert.pem ]; }; then
@@ -1048,6 +1066,7 @@ machine_require_dependencies() {
         bash "$entry" --dependencies install || return 1
         for command_name in "${missing[@]}"; do
             if [ "$command_name" = tc ]; then [ -n "$(find_tc_bin)" ] || return 1
+            elif [ "$command_name" = flock ]; then flock_supports_wait || return 1
             elif [ "$command_name" = '@ca-certificates' ]; then
                 { [ -s /etc/ssl/certs/ca-certificates.crt ] && [ -r /etc/ssl/certs/ca-certificates.crt ]; } ||
                     { [ -s /etc/ssl/cert.pem ] && [ -r /etc/ssl/cert.pem ]; } || return 1
@@ -1118,7 +1137,7 @@ clear_tc_rules_with_lock() {
     local clear_status
 
     if ! acquire_monitor_cleanup_lock; then
-        ui_err "另一个 NTC 操作正在进行（无法取得监控锁），未撤销整机限速。"
+        flock_error "另一个 NTC 操作正在进行（无法取得监控锁），未撤销整机限速。"
         return 1
     fi
     clear_tc_rules
@@ -1133,7 +1152,7 @@ remove_cron_job() {
 
     CRON_JOB_REMOVED=false
     if ! acquire_root_crontab_lock; then
-        ui_err "无法取得 NTC 的 crontab 锁，定时任务未改动。"
+        flock_error "无法取得 NTC 的 crontab 锁，定时任务未改动。"
         return 1
     fi
     if ! current_crontab="$(read_current_crontab)"; then
@@ -1179,7 +1198,7 @@ add_cron_job() {
     local current_crontab cron_entry crontab_tmp
 
     if ! acquire_root_crontab_lock; then
-        ui_err "无法取得 NTC 的 crontab 锁，定时任务未改动。"
+        flock_error "无法取得 NTC 的 crontab 锁，定时任务未改动。"
         return 1
     fi
     if ! current_crontab="$(read_current_crontab)"; then
@@ -1559,7 +1578,7 @@ restore_machine_limit() {
     fi
     if ! acquire_monitor_cleanup_lock; then
         rm -f "$restore_tmp" "$rollback_file"
-        ui_err "无法取得监控锁，未执行恢复。"
+        flock_error "无法取得监控锁，未执行恢复。"
         ntc_operation_log machine-restore failure
         return 1
     fi
@@ -1620,7 +1639,7 @@ machine_require_active_config() {
 machine_set_enforcement() {
     local mode="$1" until_epoch="$2" event="$3"
     if ! acquire_monitor_cleanup_lock; then
-        ui_err "另一个 NTC 操作正在进行（无法取得监控锁），未做任何改动。"
+        flock_error "另一个 NTC 操作正在进行（无法取得监控锁），未做任何改动。"
         ntc_operation_log "$event" failure
         return 1
     fi
@@ -1698,7 +1717,7 @@ machine_resume() {
         return 0
     fi
     if ! acquire_monitor_cleanup_lock; then
-        ui_err "另一个 NTC 操作正在进行（无法取得监控锁），未做任何改动。"
+        flock_error "另一个 NTC 操作正在进行（无法取得监控锁），未做任何改动。"
         ntc_operation_log enforcement-resume failure
         return 1
     fi

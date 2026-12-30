@@ -51,7 +51,7 @@ LOG_SIGNATURE_FILE="$WORK_DIR/monitor_log_signature"
 TG_CONFIG_FILE="$WORK_DIR/tg_notifier_config.txt"
 TC_RECOVERY_UNIT_FILE="${TRAFFIC_TOOLS_TC_RECOVERY_UNIT_FILE:-/etc/systemd/system/traffic-tools-tc-recovery.service}"
 LOG_MAX_LINES="${LOG_MAX_LINES:-5000}"
-SCRIPT_VERSION="2.2.6"
+SCRIPT_VERSION="2.2.7"
 DEPENDENCY_STATE_DIR="${DEPENDENCY_STATE_DIR:-/var/lib/trafficcop-lite/dependencies}"
 
 # >>> ntc-common:ui >>>
@@ -433,6 +433,23 @@ ui_level_color() {
 }
 # <<< ntc-common:ui <<<
 
+# >>> ntc-common:flock >>>
+# 本区块由 tools/sync-common.sh 根据 src/common/flock.sh 生成，请改源文件后运行该脚本，勿直接修改。
+# 光有 flock 命令不够：busybox 自带的不支持 -w。用共享锁试一次，不会与任何 NTC 锁冲突。
+flock_supports_wait() {
+    command -v flock >/dev/null 2>&1 && flock -s -w 1 0 </dev/null >/dev/null 2>&1
+}
+
+# 加锁失败时用：flock 本身不能用就直说，否则显示 $1（锁被占用等原因）。
+flock_error() {
+    if flock_supports_wait; then
+        ui_err "$1"
+    else
+        ui_err "系统里没有可用的 flock（自带的精简版不支持 -w），NTC 无法加锁。请先安装完整版，Alpine 运行：apk add flock"
+    fi
+}
+# <<< ntc-common:flock <<<
+
 # >>> ntc-common:input >>>
 # 本区块由 tools/sync-common.sh 根据 src/common/input.sh 生成，请改源文件后运行该脚本，勿直接修改。
 # ── 输入：读到 EOF 一律视为取消（返回 1），数字一律按十进制解析（允许前导零）─────────
@@ -774,6 +791,7 @@ dependency_tools_available() {
                 python3 -c 'import ctypes; ctypes.CDLL("libnetfilter_queue.so.1")' >/dev/null 2>&1 || return 1
                 ;;
             tc) [ -n "$(find_tc_bin)" ] || return 1 ;;
+            flock) flock_supports_wait || return 1 ;;
             *) command -v "$tool" >/dev/null 2>&1 || return 1 ;;
         esac
     done
@@ -2297,7 +2315,7 @@ add_package_for_command() {
         dnf:awk|yum:awk) add_package_once "gawk" ;;
         apk:ip|apk:tc) add_package_once "iproute2" ;;
         apk:crontab) add_package_once "dcron" ;;
-        apk:flock) add_package_once "util-linux-misc" ;;
+        apk:flock) add_package_once "flock" ;;
         apk:tac) add_package_once "coreutils" ;;
         apk:pgrep|apk:pkill) add_package_once "procps" ;;
         apk:awk) add_package_once "gawk" ;;
@@ -2319,6 +2337,8 @@ required_command_available() {
     elif [ "$command_name" = '@ca-certificates' ]; then
         { [ -s /etc/ssl/certs/ca-certificates.crt ] && [ -r /etc/ssl/certs/ca-certificates.crt ]; } ||
             { [ -s /etc/ssl/cert.pem ] && [ -r /etc/ssl/cert.pem ]; }
+    elif [ "$command_name" = flock ]; then
+        flock_supports_wait
     else
         command_exists "$command_name"
     fi
@@ -6894,6 +6914,21 @@ monitor_status() {
 }
 
 # ── 入口 ────────────────────────────────────────────────────────────────
+# 配置入口在加锁前先确认 flock 能用，不能用就补装；其余依赖仍在持锁后检查。
+monitor_ensure_flock() {
+    local PACKAGE_MANAGER
+    local packages_to_install=()
+    flock_supports_wait && return 0
+    PACKAGE_MANAGER=$(detect_package_manager)
+    if [ -n "$PACKAGE_MANAGER" ]; then
+        add_package_for_command flock
+        echo "$(date '+%Y-%m-%d %H:%M:%S') 缺少可用的 flock，将使用 $PACKAGE_MANAGER 安装：${packages_to_install[*]}" | tee -a "$LOG_FILE"
+        install_packages "${packages_to_install[@]}" && hash -r && flock_supports_wait && return 0
+    fi
+    flock_error "无法安装 flock。"
+    return 1
+}
+
 # 取监控锁（fd 9）。cron：拿不到就静默退出（上一轮或配置向导还在运行，返回 3）；
 # 开机恢复与交互操作最多等 15 秒。
 monitor_take_lock() {
@@ -6906,13 +6941,17 @@ monitor_take_lock() {
             ;;
         recover)
             if ! flock -w 15 9; then
-                echo "$(date '+%Y-%m-%d %H:%M:%S') 另一个脚本实例长时间占用监控锁，TC 恢复未执行。" | tee -a "$LOG_FILE"
+                if flock_supports_wait; then
+                    echo "$(date '+%Y-%m-%d %H:%M:%S') 另一个脚本实例长时间占用监控锁，TC 恢复未执行。" | tee -a "$LOG_FILE"
+                else
+                    flock_error "TC 恢复未执行。" 2>&1 | tee -a "$LOG_FILE"
+                fi
                 return 1
             fi
             ;;
         *)
             if ! flock -w 15 9; then
-                ui_err "另一个 NTC 操作正在进行（每分钟的检查或另一处配置），请稍后再试。"
+                flock_error "另一个 NTC 操作正在进行（每分钟的检查或另一处配置），请稍后再试。"
                 return 1
             fi
             ;;
@@ -7032,6 +7071,7 @@ main() {
             ;;
         --config-set)
             shift
+            monitor_ensure_flock || return 1
             monitor_take_lock || return 1
             if ! check_and_install_packages; then
                 ui_err "依赖检查未通过，未修改配置。"
@@ -7041,6 +7081,7 @@ main() {
             return $?
             ;;
         *)
+            monitor_ensure_flock || return 1
             monitor_take_lock || return 1
             if ! check_and_install_packages; then
                 echo "$(date '+%Y-%m-%d %H:%M:%S') 依赖检查未通过，已停止后续配置和限速检查。" | tee -a "$LOG_FILE"
